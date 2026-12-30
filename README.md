@@ -9,7 +9,8 @@
 </p>
 
 <p align="center">
-  <a href="#download-and-install"><strong>Download and install</strong></a> ·
+  <a href="https://github.com/Gamemerst/qBitKeep/releases/latest"><strong>Download for Windows</strong></a> ·
+  <a href="#download-and-install">Installation</a> ·
   <a href="docs/compatibility.md">Compatibility</a> ·
   <a href="#upgrade">Upgrade</a> ·
   <a href="docs/guide.md#connection-health">Health</a> ·
@@ -58,7 +59,7 @@ See [provider requirements and test coverage](docs/compatibility.md) for example
 
 Use the Windows ZIP under **Releases**. If you prefer to build it yourself, see [Build from source](AUDIT.md#rebuild-the-release).
 
-1. Open **Releases** on this repository’s GitHub page. Under **Assets**, download `qBitKeep-1.3.4.zip` and `SHA256SUMS.txt` from the same release. GitHub’s automatic source archives have different checksums.
+1. Open the [release page](https://github.com/Gamemerst/qBitKeep/releases/tag/v1.3.4). Use the links at the top to download `qBitKeep-1.3.4.zip` and `SHA256SUMS.txt` from the same release. GitHub’s automatic source archives have different checksums.
 2. **Verify the ZIP before opening `Setup.cmd`.** [Compare its SHA-256](docs/guide.md#verify-the-download) with a trusted value outside the ZIP. The launcher and script are unsigned. An altered archive could change both the script and the launcher's built-in check. Extract the whole ZIP to a new folder and keep `desktop` beside the script.
 3. Double-click **Setup.cmd** as your regular Windows user. If prompted, review the script and type `UNBLOCK` in uppercase to continue. Press Enter without typing to cancel.
 4. For port sync, complete the [qBittorrent checklist](#set-up-port-sync) and choose the [source that fits your VPN](#will-my-vpn-work). Choose **2** for backups only or **3** to [upgrade](#upgrade). Press **Q** to quit.
