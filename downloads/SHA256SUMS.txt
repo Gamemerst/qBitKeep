@@ -1,0 +1,6 @@
+ea6c7155daca84a4c7ef2daaced919e5a595ff5536578d0060a07fb27bbe0e53  qBitKeep-1.3.4.zip
+5a215650f1500aca47c1a0bad2293deaee96f0e63e30d4992bdc764f957f8c74  qBitKeep-1.3.4-Source.zip
+1d3d3f41492b278b6a95f824bdc887ee37895f077e21fffd142a66f07ed1eed2  qBitKeep-1.3.4/qBitKeep.ps1
+b1519882ae64161d1d12a6315287a52aada7d2a9ceb87fbf32819327c77aeecd  qBitKeep-1.3.4/desktop/qBitKeep.cs
+bb78a3aa49df47a042f31ddf6fe7e2aa1da9c5ccde1a01eaf7bfbcd2bb7dc8ca  qBitKeep-1.3.4/desktop/qBitKeep.ico
+4f12fdfa064588f2ed78e616d7ea01f478aa6426c85e24e739e3b278ebc69c92  qBitKeep-1.3.4/Setup.cmd
