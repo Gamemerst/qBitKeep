@@ -1,0 +1,83 @@
+name: Windows acceptance
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      examples:
+        description: Render the Windows views with synthetic data for the documentation
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 12
+    steps:
+      - name: Check out the exact GitHub event revision
+        shell: pwsh
+        env:
+          READ_TOKEN: ${{ github.token }}
+        run: |
+          # A 64-character revision requires a SHA-256 Git repository.
+          $format = if ($env:GITHUB_SHA.Length -eq 64) { 'sha256' } else { 'sha1' }
+          git init --quiet "--object-format=$format" .
+          if ($LASTEXITCODE) { throw 'Git init failed' }
+          $auth = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("x-access-token:$env:READ_TOKEN"))
+          Write-Output "::add-mask::$auth"
+          $env:READ_HEADER = "Authorization: Basic $auth"
+          git --config-env=http.extraHeader=READ_HEADER fetch --no-tags --depth=1 "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY.git" $env:GITHUB_REF
+          if ($LASTEXITCODE -or (git rev-parse FETCH_HEAD) -cne $env:GITHUB_SHA) { throw 'Revision changed or fetch failed' }
+          git checkout --quiet --detach FETCH_HEAD
+          if ($LASTEXITCODE) { throw 'Checkout failed' }
+      - name: Check embedded C# and XAML against source
+        run: python tools/package.py --check
+      - name: Render examples from an isolated test profile
+        if: github.event_name == 'workflow_dispatch' && inputs.examples
+        shell: pwsh
+        run: |
+          $env:TMP = $env:TEMP = $env:RUNNER_TEMP
+          pwsh.exe -NoLogo -NoProfile -STA -NonInteractive -File ./tests/Test-WindowsFlow.ps1 -RenderExamples
+          if ($LASTEXITCODE -ne 0) { throw 'Rendering failed' }
+      - name: Save example images
+        if: github.event_name == 'workflow_dispatch' && inputs.examples
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: examples
+          path: ${{ runner.temp }}/examples/*.png
+          if-no-files-found: error
+          retention-days: 1
+      - name: Check the double-click installer without installing
+        shell: pwsh
+        run: |
+          $folder=Join-Path $env:RUNNER_TEMP 'setup & verify'
+          $null=New-Item -Type Directory -Path $folder
+          Copy-Item ./Setup.cmd,./qBitKeep.ps1 -Destination $folder
+          Push-Location $folder
+          try {
+            $result='Q','' | cmd.exe /d /c Setup.cmd 2>&1 | Out-String
+            if ($LASTEXITCODE -or $result -notmatch 'Upgrade and keep the current login and settings') { throw "Menu check failed. $result" }
+            Add-Content -Path ./qBitKeep.ps1 -Value '# simulated change'
+            $result='Q','' | cmd.exe /d /c Setup.cmd 2>&1 | Out-String
+            if (!$LASTEXITCODE -or $result -notmatch 'hash mismatch' -or $result -match 'Upgrade and keep the current login and settings') { throw 'Script change went undetected' }
+            $global:LASTEXITCODE=0
+          } finally { Pop-Location }
+      - name: Test isolated profiles on Windows PowerShell and PowerShell 7
+        shell: pwsh
+        run: |
+          $env:TMP = $env:TEMP = $env:RUNNER_TEMP
+          foreach ($hostPath in 'powershell.exe','pwsh.exe') {
+            foreach ($suite in 'Appearance','Providers','Health','TrayActions','Interrupted','Recovery','Windows','WindowsFlow') {
+              Write-Host "Running $suite on $hostPath"
+              & $hostPath -NoLogo -NoProfile -STA -NonInteractive -File "./tests/Test-$suite.ps1"
+              if ($LASTEXITCODE -ne 0) { throw "$suite failed on $hostPath" }
+            }
+          }
+          foreach ($hostPath in 'powershell.exe','pwsh.exe') {
+            Write-Host "Measuring idle usage on $hostPath"
+            & $hostPath -NoLogo -NoProfile -STA -NonInteractive -File ./tests/Measure-Idle.ps1
+            if ($LASTEXITCODE -ne 0) { throw "Idle sample failed on $hostPath" }
+          }

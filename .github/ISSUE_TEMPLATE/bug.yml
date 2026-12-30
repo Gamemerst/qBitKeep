@@ -1,0 +1,42 @@
+name: Report a bug
+description: Report an error or unexpected behavior with a safe example.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Issues are public.** For a suspected security problem, use **Security → Advisories → Report a vulnerability**. If the button is missing, ask for a private contact without posting any details.
+        Use invented values. Omit real paths, IP addresses, ports, accounts, torrent names and tracker links. Never attach a profile, backup, log or screenshot containing private data.
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: Include qBitKeep, Windows, PowerShell and qBittorrent if known.
+      placeholder: qBitKeep 1.3.4, Windows 11, PowerShell 5.1, qBittorrent 5.3
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Where did it happen?
+      options:
+        - Setup or startup
+        - Port sync or Web UI
+        - Backup or recovery
+        - Tray, settings or display
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: How can we reproduce it safely?
+      description: Describe the mode and steps with a disposable profile. For recovery problems, preserve your copies and skip risky steps.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: What happened and what did you expect?
+      description: Include the error message with personal details removed.
+    validations:
+      required: true

@@ -1,0 +1,65 @@
+name: Release checks
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  portable:
+    name: Tests and release archives
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      POWERSHELL_TELEMETRY_OPTOUT: '1'
+      POWERSHELL_UPDATECHECK: 'Off'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and check both archives
+        run: |
+          set -euo pipefail
+          python3 tools/package.py
+          cd dist
+          for file in *.zip; do unzip -q "$file"; done
+          sha256sum -c SHA256SUMS.txt
+          python3 qBitKeep-*-Source/tools/package.py ../rebuilt
+          for file in *.zip SHA256SUMS.txt; do cmp "$file" "../rebuilt/$file"; done
+      - name: Exercise the packaged script with disposable data
+        run: |
+          set -euo pipefail
+          cd dist/qBitKeep-*[0-9]
+          for suite in Safety Automatic Settings Backup Interrupted TrayActions Recovery Health Providers Appearance; do
+            pwsh -NoLogo -NoProfile -NonInteractive -File "tests/Test-$suite.ps1"
+          done
+          python3 tests/test_http.py
+
+  codeql:
+    # Use public-repository code scanning. PowerShell is covered by the tests above.
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [actions, csharp, python]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          category: "/language:${{ matrix.language }}"

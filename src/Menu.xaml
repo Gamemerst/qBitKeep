@@ -1,0 +1,119 @@
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="qBitKeep Menu" ShowInTaskbar="False" WindowStyle="None" ResizeMode="NoResize"
+        Topmost="True" SizeToContent="Height" Width="224" WindowStartupLocation="Manual"
+        FontFamily="Segoe UI Variable Text, Segoe UI, Arial" FontSize="13"
+        Background="#17132B" Foreground="#FAF9FF"
+        UseLayoutRounding="True" TextOptions.TextFormattingMode="Display" TextOptions.TextRenderingMode="ClearType">
+  <Window.Resources>
+    <Style x:Key="MenuItemBtn" TargetType="Button">
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Height" Value="34"/>
+      <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+      <Setter Property="Background" Value="Transparent"/>
+      <Setter Property="Foreground" Value="#EFEBF9"/>
+      <Setter Property="BorderThickness" Value="0"/>
+      <Setter Property="Padding" Value="10,0"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="Bg" CornerRadius="6" Background="{TemplateBinding Background}" Padding="{TemplateBinding Padding}">
+              <ContentPresenter VerticalAlignment="Center" HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Bg" Property="Background" Value="#2B244B"/></Trigger>
+              <Trigger Property="IsPressed" Value="True"><Setter TargetName="Bg" Property="Background" Value="#382F62"/></Trigger>
+              <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Bg" Property="Background" Value="#2B244B"/></Trigger>
+              <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.4"/><Setter Property="Cursor" Value="Arrow"/></Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style x:Key="MenuDangerBtn" TargetType="Button" BasedOn="{StaticResource MenuItemBtn}">
+      <Setter Property="Foreground" Value="#FFB3C3"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="Bg" CornerRadius="6" Background="{TemplateBinding Background}" Padding="{TemplateBinding Padding}">
+              <ContentPresenter VerticalAlignment="Center" HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Bg" Property="Background" Value="#3A1C2D"/></Trigger>
+              <Trigger Property="IsPressed" Value="True"><Setter TargetName="Bg" Property="Background" Value="#4B2339"/></Trigger>
+              <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Bg" Property="Background" Value="#3A1C2D"/></Trigger>
+              <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.4"/></Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style x:Key="MenuIcon" TargetType="Path">
+      <Setter Property="Stroke" Value="#BFAFF8"/><Setter Property="StrokeThickness" Value="1.5"/>
+      <Setter Property="Width" Value="15"/><Setter Property="Height" Value="15"/>
+      <Setter Property="Stretch" Value="Uniform"/><Setter Property="VerticalAlignment" Value="Center"/>
+    </Style>
+  </Window.Resources>
+  <Border BorderThickness="1" BorderBrush="#413763" Padding="6">
+    <StackPanel Name="MenuBody">
+      <StackPanel.RenderTransform><TranslateTransform/></StackPanel.RenderTransform>
+      <DockPanel Margin="10,6,10,6">
+        <Ellipse Name="MenuDot" Width="8" Height="8" Fill="#FF859F" VerticalAlignment="Center" Margin="0,0,8,0"/>
+        <TextBlock Name="MenuStatus" Text="Port unverified" FontWeight="SemiBold" FontSize="12.5" Foreground="#E4DFF7" VerticalAlignment="Center"/>
+      </DockPanel>
+      <Border Height="1" Background="#2C2646" Margin="6,2,6,5"/>
+      <Button Name="MenuDetails" Style="{StaticResource MenuItemBtn}">
+        <DockPanel>
+          <Path Style="{StaticResource MenuIcon}" Stroke="#68EBC4" Data="M3,8 H20 L15,3 M21,16 H4 L9,21" Margin="0,0,9,0"/>
+          <TextBlock Text="Connection details" FontWeight="SemiBold" VerticalAlignment="Center"/>
+        </DockPanel>
+      </Button>
+      <Button Name="MenuSync" Style="{StaticResource MenuItemBtn}" ToolTip="Sync the port and open local connection health">
+        <DockPanel>
+          <Path Style="{StaticResource MenuIcon}" Data="M20,10 A8,8 0 0 0 5,8 M20,4 V10 H14 M4,14 A8,8 0 0 0 19,16 M4,20 V14 H10" Margin="0,0,9,0"/>
+          <TextBlock Text="Sync now" VerticalAlignment="Center"/>
+        </DockPanel>
+      </Button>
+      <Button Name="MenuCopy" Style="{StaticResource MenuItemBtn}">
+        <DockPanel>
+          <Path Style="{StaticResource MenuIcon}" Data="M9,9 H20 V20 H9 Z M5,15 H4 V4 H15 V5" Margin="0,0,9,0"/>
+          <TextBlock Name="MenuCopyText" Text="Copy port" VerticalAlignment="Center"/>
+        </DockPanel>
+      </Button>
+      <Button Name="MenuPrivacy" Style="{StaticResource MenuItemBtn}">
+        <DockPanel>
+          <Path Style="{StaticResource MenuIcon}" Data="M1.5,11 Q5,4.8 11,4.8 T20.5,11 Q17,17.2 11,17.2 T1.5,11 Z M14,11 A3,3 0 1 1 8,11 A3,3 0 1 1 14,11" Margin="0,0,9,0"/>
+          <TextBlock DockPanel.Dock="Right" Text="Ctrl+H" FontSize="11" Foreground="#8F86B2" VerticalAlignment="Center"/>
+          <TextBlock Name="MenuPrivacyText" Text="Hide ports" VerticalAlignment="Center"/>
+        </DockPanel>
+      </Button>
+      <Border Height="1" Background="#2C2646" Margin="6,5"/>
+      <Button Name="MenuBackups" Style="{StaticResource MenuItemBtn}">
+        <DockPanel>
+          <Path Style="{StaticResource MenuIcon}" Data="M7,18 H6 A4.5,4.5 0 0 1 5.5,9 A6.5,6.5 0 0 1 18,8.5 A4.8,4.8 0 0 1 18,18 H17 M12,21 V10 M8,14 L12,10 L16,14" Margin="0,0,9,0"/>
+          <TextBlock DockPanel.Dock="Right" Name="MenuBackupFlag" FontWeight="Bold" Foreground="#FF859F" VerticalAlignment="Center"/>
+          <TextBlock Text="Backups" VerticalAlignment="Center"/>
+        </DockPanel>
+      </Button>
+      <Button Name="MenuBackupNow" Style="{StaticResource MenuItemBtn}">
+        <DockPanel>
+          <Path Style="{StaticResource MenuIcon}" Data="M12,3 A9,9 0 1 1 4,8 M3,3 V9 H9 M12,7 V13 L16,15" Margin="0,0,9,0"/>
+          <TextBlock Text="Back up now" VerticalAlignment="Center"/>
+        </DockPanel>
+      </Button>
+      <Button Name="MenuSettings" Style="{StaticResource MenuItemBtn}">
+        <DockPanel>
+          <Path Style="{StaticResource MenuIcon}" Data="M3,7 H7 M12,7 H21 M3,17 H13 M18,17 H21 M7,4 H12 V10 H7 Z M13,14 H18 V20 H13 Z" Margin="0,0,9,0"/>
+          <TextBlock Text="Settings" VerticalAlignment="Center"/>
+        </DockPanel>
+      </Button>
+      <Border Height="1" Background="#2C2646" Margin="6,5"/>
+      <Button Name="MenuExit" Style="{StaticResource MenuDangerBtn}">
+        <DockPanel>
+          <Path Style="{StaticResource MenuIcon}" Stroke="#FF859F" Data="M12,3 V11 M7,5.7 A8,8 0 1 0 17,5.7" Margin="0,0,9,0"/>
+          <TextBlock Text="Exit watcher..." VerticalAlignment="Center"/>
+        </DockPanel>
+      </Button>
+    </StackPanel>
+  </Border>
+</Window>

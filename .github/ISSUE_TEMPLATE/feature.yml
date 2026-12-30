@@ -1,0 +1,21 @@
+name: Suggest a feature
+description: Describe a task you would like qBitKeep to make easier.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please use example data. Keep personal settings, account details, logs and security reports out of public issues.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do?
+      description: Describe the workflow and where you get stuck.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: What would make that easier?
+      description: Include any privacy, accessibility or recovery considerations.
+    validations:
+      required: true
