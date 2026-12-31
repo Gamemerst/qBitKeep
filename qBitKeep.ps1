@@ -15,6 +15,9 @@ Watch mode uses one login and exits on API or binding errors.
 param(
     [Parameter(ParameterSetName='Setup', Mandatory=$true)][switch]$Setup,
     [Parameter(ParameterSetName='Install')][switch]$BackupOnly,
+    [Parameter(ParameterSetName='Install')][string]$ClientPath,
+    [Parameter(ParameterSetName='Install')][ValidateSet('PIA','PMP')][string]$NativeSource,
+    [Parameter(ParameterSetName='Install')][string]$VpnGateway,
     [Parameter(ParameterSetName='Install')][ValidateSet('TorrentUPnP','WebUPnP','ReverseProxy','Clickjacking','WebUIWhitelist','WhitelistScope','CSRF','HostHeader','LocalLogin')][string[]]$SkipCheck,
     [Parameter(ParameterSetName='Install')][Parameter(ParameterSetName='Sync')][Parameter(ParameterSetName='Read')][string]$VpnAdapter,
     [Parameter(ParameterSetName='Install')][Parameter(ParameterSetName='Sync')][Parameter(ParameterSetName='Read')][string]$ForwardedPort,
@@ -42,6 +45,9 @@ param(
     [ValidateRange(1,3600)][int]$TimeoutSeconds = 120
 )
 
+if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') {
+    throw 'qBitKeep requires FullLanguage mode. Check application control policy with your administrator.'
+}
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
@@ -56,8 +62,8 @@ function Stop-Sync {
 
 function Read-ProtonTail {
     $file = Join-Path $env:LOCALAPPDATA 'Proton\Proton VPN\Logs\client-logs.txt'
-    $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
-    $stream = [IO.File]::Open($file, [IO.FileMode]::Open, [IO.FileAccess]::Read, $share)
+    Initialize-BackupEngine
+    $stream = [PortSyncBackup.CopyJob]::OpenShared($file)
     try {
         $length = $stream.Length
         $size = [int][Math]::Min([long]262144, $length)
@@ -81,51 +87,8 @@ function Read-ProtonTail {
 
 function Find-LiveMapping {
     param([string]$Text, [datetimeoffset]$After, [datetimeoffset]$Now)
-    # Never act on an earlier success while a newer event is only partly written.
-    if (!$Text.EndsWith("`n")) { return }
-    $found = $null
-    $blocked = $false
-    $last = [datetimeoffset]::MinValue
-    # Filter the bounded log tail as a collection, before running PowerShell
-    # parsing logic. Preserve source order and partial-line rejection.
-    $events=($Text -split '\r?\n') -match 'PortForwarding Status|Port forwarding (port|status) changed|Status updated to |Received VPN Status '
-    foreach ($line in $events) {
-        if ($line.Length -gt 4096 -or $line -notmatch '^(?<time>\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,7})?(?:Z|[+-]\d\d:\d\d))\s*\|') {
-            # A damaged event invalidates an older lease. It must not poison
-            # subsequent complete refreshes for the rest of the log tail.
-            $found=$null
-            continue
-        }
-        $stamp = [datetimeoffset]::MinValue
-        if (![datetimeoffset]::TryParse($Matches.time, [cultureinfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$stamp)) { $found=$null; continue }
-        if ($stamp -gt $Now -or $stamp -lt $last) { return }
-        if ($stamp -le $After) { continue }
-        $last = $stamp
-        if ($line -match 'Status updated to |Received VPN Status ') {
-            $found = $null
-            $blocked = ($line -notmatch "Status updated to Connected(?:\.|$)|Received VPN Status 'Connected'" -or $line -match 'Guest hole')
-            continue
-        }
-        if ($line -match 'Port forwarding port changed') {
-            if ($line -notmatch "changed from '[0-9]*' to '([1-9][0-9]{3,4})'\." -or !$found -or [int]$Matches[1] -ne $found.Port) { $found = $null }
-            continue
-        }
-        if ($line -match 'Port forwarding status changed') {
-            if ($line -notmatch "to 'SleepingUntilRefresh'\.") { $found = $null }
-            continue
-        }
-        # A port change alone has no lease information. Only accept a positive
-        # refresh, with matching internal/external ports and time to spare.
-        $found = $null
-        if ($blocked -or $line -notmatch "^[^|]+\|\s*INFO\s*\|\s*PROCESS\.COMM\s*\|\s*Received PortForwarding Status 'SleepingUntilRefresh' triggered at '[^']+', Port pair ([1-9][0-9]{3,4})->\1, expiring in (\d\d:[0-5]\d:[0-5]\d)(?:\.\d+)?(?:\s|$)") { continue }
-        $port = [int]$Matches[1]
-        $life = [timespan]::Zero
-        if (![timespan]::TryParseExact($Matches[2], 'hh\:mm\:ss', [cultureinfo]::InvariantCulture, [ref]$life)) { continue }
-        $seconds = [Math]::Min(45.0, $life.TotalSeconds - 5.0)
-        if ($port -lt 1024 -or $port -gt 65535 -or $seconds -le 0) { continue }
-        $found = [pscustomobject]@{ Port=$port; Expires=$stamp.AddSeconds($seconds) }
-    }
-    if ($found -and $found.Expires -gt $Now) { return $found }
+    Initialize-BackupEngine
+    return [PortSyncLocal.ProtonLog]::Read($Text,$After,$Now)
 }
 
 function Get-Tunnel {
@@ -169,12 +132,12 @@ function Select-CustomTunnel {
 
 function Get-SourceTunnel($Options) {
     if (!$Options -or $Options.Source -eq 'Proton') { return Get-Tunnel }
-    if ($Options.Source -notin @('Fixed','File')) { return }
+    if ($Options.Source -notin @('Fixed','File','PIA','PMP')) { return }
     return Select-CustomTunnel ([Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) $Options.Adapter
 }
 
 function Validate-PortPath([string]$Path) {
-    if (!$Path -or $Path.Length -gt 480 -or $Path -match '[\p{Cc}\p{Cf}]') { Stop-Sync 'Choose a plain local port file.' }
+    if (!$Path -or $Path.Length -gt 248 -or $Path -match '[\p{Cc}\p{Cf}]') { Stop-Sync 'Choose a plain local port file.' }
     if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
         if ($Path -cnotmatch '\A[A-Za-z]:\\[^\\/:*?"<>|]+(?:\\[^\\/:*?"<>|]+)*\z' -or
             $Path -match '(?:^|\\)(?:con|aux|prn|nul|com[1-9]|lpt[1-9])(?:[.\\]|$)|[. ](?:\\|$)|~[0-9]+(?:[.\\]|$)') {
@@ -208,16 +171,17 @@ function Get-FileLease {
 }
 
 function Get-ProtectionNotice([int]$newlySkipped) {
+    Initialize-BackupEngine
     $lines=@()
-    if ($newlySkipped -band 1) { $lines+='Torrent UPnP can expose the listening port through your router.' }
-    if ($newlySkipped -band 2) { $lines+='Web UI UPnP can expose the control panel to the internet.' }
-    if ($newlySkipped -band 4) { $lines+='A misconfigured reverse proxy can expose the Web UI or trust forged headers.' }
-    if ($newlySkipped -band 8) { $lines+='Without clickjacking protection, other pages can disguise Web UI actions.' }
-    if ($newlySkipped -band 16) { $lines+='Whitelisted IPs can control qBittorrent without a password. Reassigned IPs pass access to a new device.' }
-    if ($newlySkipped -band 32) { $lines+='Expanding whitelist scope to a /24 covers 256 addresses. Every device in an allowed range can control qBittorrent. If this PC is included, requiring a local login stops sync. Use /32 for one VM.' }
-    if ($newlySkipped -band 64) { $lines+='Without CSRF protection, malicious sites may trigger actions through your browser session.' }
-    if ($newlySkipped -band 128) { $lines+='Without Host header checks, DNS rebinding can expose the Web UI to a malicious site.' }
-    if ($newlySkipped -band 256) { $lines+='Without local login, other apps and users on this PC can control qBittorrent. Saved credentials stay encrypted and unused while access is anonymous.' }
+    if ($newlySkipped -band [int][PortSyncLocal.WebExceptionFlags]::TorrentUPnP) { $lines+='Torrent UPnP can expose the listening port through your router.' }
+    if ($newlySkipped -band [int][PortSyncLocal.WebExceptionFlags]::WebUPnP) { $lines+='Web UI UPnP can expose the control panel to the internet.' }
+    if ($newlySkipped -band [int][PortSyncLocal.WebExceptionFlags]::ReverseProxy) { $lines+='A misconfigured reverse proxy can expose the Web UI or trust forged headers.' }
+    if ($newlySkipped -band [int][PortSyncLocal.WebExceptionFlags]::Clickjacking) { $lines+='Without clickjacking protection, other pages can disguise Web UI actions.' }
+    if ($newlySkipped -band [int][PortSyncLocal.WebExceptionFlags]::WebUIWhitelist) { $lines+='Whitelisted IPs can control qBittorrent without a password. Reassigned IPs pass access to a new device.' }
+    if ($newlySkipped -band [int][PortSyncLocal.WebExceptionFlags]::WhitelistScope) { $lines+='Expanding whitelist scope to a /24 covers 256 addresses. Every device in an allowed range can control qBittorrent. If this PC is included, requiring a local login stops sync. Use /32 for one VM.' }
+    if ($newlySkipped -band [int][PortSyncLocal.WebExceptionFlags]::CSRF) { $lines+='Without CSRF protection, malicious sites may trigger actions through your browser session.' }
+    if ($newlySkipped -band [int][PortSyncLocal.WebExceptionFlags]::HostHeader) { $lines+='Without Host header checks, DNS rebinding can expose the Web UI to a malicious site.' }
+    if ($newlySkipped -band [int][PortSyncLocal.WebExceptionFlags]::LocalLogin) { $lines+='Without local login, other apps and users on this PC can control qBittorrent. Saved credentials stay encrypted and unused while access is anonymous.' }
     return ($lines -join [Environment]::NewLine)
 }
 
@@ -237,12 +201,21 @@ function Get-VerifiedMapping {
     $options=$State['Options']
     $vpn = Get-SourceTunnel $options
     $State.Name = if ($vpn) { $vpn.Name } else { '' }
-    if (!$vpn) { $State.Key = ''; return }
+    if (!$vpn) { $State.Key=''; $State.Native=$null; return }
     $key = '{0}|{1}|{2}' -f $vpn.Id,$vpn.Name,$vpn.IP
     if ($key -ne $State.Key) {
         $State.Key = $key
         $State.After = [datetimeoffset]::UtcNow
-        if (!$options -or $options.Source -ne 'Fixed') { return }
+        $State.Native=$null
+        if (!$options -or $options.Source -notin 'Fixed','PIA','PMP') { return }
+    }
+    if ($options -and $options.Source -in 'PMP','PIA') {
+        if ($options.Source -eq 'PMP' -and $State['Preflight'] -and
+            (!$State['Native'] -or [datetimeoffset]::UtcNow -ge $State.Native.Renew -or [datetimeoffset]::UtcNow -lt $State.Native.Start -or
+                $State.Native.Clock.Elapsed.TotalSeconds -ge $State.Native.Duration)) {
+            return [pscustomobject]@{Port=$options.FixedPort;Key=$key;Name=$vpn.Name;IP=$vpn.IP;Expires=[datetimeoffset]::MaxValue}
+        }
+        return Get-NativeLease $State $vpn $key
     }
     if ($options -and $options.Source -eq 'Fixed') {
         return [pscustomobject]@{Port=$options.FixedPort; Key=$key; Name=$vpn.Name; IP=$vpn.IP; Expires=[datetimeoffset]::MaxValue}
@@ -270,6 +243,199 @@ function Get-VerifiedMapping {
 }
 
 # A binding describes the local qBittorrent listener, never a remote API host.
+# Native providers only consume the explicitly chosen active tunnel.
+function Resolve-PiaValue([string]$Text) {
+    $value=$Text.Trim()
+    if ($value -cnotmatch '\A[1-9][0-9]{3,4}\z' -or [int]$value -lt 1024 -or [int]$value -gt 65535) {
+        Stop-Sync 'PIA has no usable forwarded port. Connect to a forwarding region and enable Request Port Forwarding.'
+    }
+    return [int]$value
+}
+
+function Invoke-PiaQuery([ValidateSet('connectionstate','portforward')][string]$Query) {
+    Initialize-BackupEngine
+    $exe=Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'Private Internet Access\piactl.exe'
+    try { $lock=[PortSyncBackup.CopyJob]::OpenPrivate($exe,$false) }
+    catch { Stop-Sync 'PIA control tool unavailable. Install the Windows client in its default Program Files folder.' }
+    $process=[Diagnostics.Process]::new()
+    try {
+        $info=$process.StartInfo
+        $info.FileName=$exe
+        $info.WorkingDirectory=[IO.Path]::GetDirectoryName($exe)
+        $info.Arguments='get '+$Query
+        $info.UseShellExecute=$false
+        $info.CreateNoWindow=$true
+        $info.RedirectStandardOutput=$true
+        $info.RedirectStandardError=$true
+        if (!$process.Start()) { throw 'PIA' }
+        try { return [PortSyncLocal.ClientOutput]::Read($process,3000) }
+        catch [TimeoutException] { Stop-Sync 'PIA control tool timed out. Check the client service.' }
+    } catch {
+        if ($_.Exception.Data['PortSync']) { throw }
+        Stop-Sync 'PIA control tool could not read the connection. Check the client installation and service.'
+    } finally { $lock.Dispose(); $process.Dispose() }
+}
+
+function Test-PmpGateway([string]$Address) {
+    $parsed=$null
+    if (![Net.IPAddress]::TryParse($Address,[ref]$parsed) -or $parsed.ToString() -cne $Address) { return $false }
+    return $Address -match '\A(10\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.)'
+}
+
+function Request-PmpLease($Vpn,[string]$Gateway,[int]$Port,[int]$Listening,[int]$WebPort) {
+    Initialize-BackupEngine
+    if (!(Test-PmpGateway $Gateway) -or $Gateway -eq $Vpn.IP -or !(Test-PmpGateway $Vpn.IP)) {
+        Stop-Sync 'Choose the private IPv4 gateway inside the VPN tunnel and a separate private tunnel address.'
+    }
+    $nic=@([Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() | Where-Object { $_.Id -eq $Vpn.Id -and $_.OperationalStatus -eq 'Up' })
+    if ($nic.Count -ne 1) { Stop-Sync 'NAT-PMP tunnel changed. Reconnect the VPN.' }
+    $index=$nic[0].GetIPProperties().GetIPv4Properties().Index
+    $adapter=@(Get-NetAdapter -IncludeHidden -InterfaceIndex $index -ErrorAction Stop)
+    if ($adapter.Count -ne 1 -or $adapter[0].HardwareInterface -ne $false -or $adapter[0].Name -ne $Vpn.Name) {
+        Stop-Sync 'NAT-PMP requires a virtual VPN adapter. Physical network connections are refused.'
+    }
+    $udp=[Net.Sockets.UdpClient]::new([Net.Sockets.AddressFamily]::InterNetwork)
+    try {
+        # Windows IP_UNICAST_IF takes the interface index in network byte order.
+        $udp.Client.SetSocketOption([Net.Sockets.SocketOptionLevel]::IP,[Net.Sockets.SocketOptionName]31,[Net.IPAddress]::HostToNetworkOrder([int]$index))
+        $udp.Client.Bind([Net.IPEndPoint]::new([Net.IPAddress]::Parse($Vpn.IP),0))
+        $udp.Client.ReceiveTimeout=1500
+        $endpoint=[Net.IPEndPoint]::new([Net.IPAddress]::Parse($Gateway),5351)
+        $udp.Connect($endpoint)
+        return [PortSyncLocal.Pmp]::Acquire($udp,$Port,$Listening,$WebPort)
+    } catch {
+        $reason=$_.Exception.GetBaseException()
+        if ($reason -is [TimeoutException]) { Stop-Sync 'No NAT-PMP reply after four attempts. Verify UDP 5351 on the selected tunnel.' }
+        if ($reason -is [IO.InvalidDataException]) {
+            switch -Regex ($reason.Message) {
+                '^Rejected [0-9]+$' { Stop-Sync ("NAT-PMP gateway rejected the request. Result "+$reason.Message.Substring(9)+'. Check VPN forwarding support.') }
+                '^Local$' { Stop-Sync 'Choose a torrent listening port above 1023, separate from the Web UI.' }
+                '^Web$' { Stop-Sync 'The assigned port conflicts with the Web UI. Choose another Web UI port.' }
+                '^Release$' { Stop-Sync 'The gateway did not acknowledge the first mapping release. No new port was applied. Check dynamic port support.' }
+                '^Mismatch$' { Stop-Sync 'VPN gateway cannot map both TCP and UDP to the same listening port. Try a different port or source.' }
+                default { Stop-Sync 'NAT-PMP returned an invalid port or a lease shorter than 30 seconds.' }
+            }
+        }
+        if ($_.Exception.Data['PortSync']) { throw }
+        Stop-Sync 'NAT-PMP failed on the selected tunnel. Verify the gateway address, UDP 5351 and forwarding support.'
+    } finally { $udp.Dispose() }
+}
+
+function Get-NativeLease($State,$Vpn,[string]$Key) {
+    $now=[datetimeoffset]::UtcNow
+    $opt=$State.Options
+    if ($State['Native'] -and $State.Native.Key -ceq $Key -and $now -ge $State.Native.Start -and
+        $now -lt $State.Native.Renew -and $State.Native.Clock.Elapsed.TotalSeconds -lt $State.Native.Duration) {
+        return $State.Native
+    }
+    $previous=$State['Native']
+    $State.Native=$null
+    $clock=[Diagnostics.Stopwatch]::StartNew()
+    if ($opt.Source -eq 'PIA') {
+        if ((Invoke-PiaQuery 'connectionstate') -cne 'Connected') { Stop-Sync 'PIA is not connected. Waiting for the VPN client.' }
+        $port=Resolve-PiaValue (Invoke-PiaQuery 'portforward')
+        $ttl=25
+        $duration=15
+    } else {
+        $port=$opt.FixedPort
+        if ($State['Authorized'] -cne $Key) { Stop-Sync 'NAT-PMP is waiting for a verified local Web UI and VPN binding.' }
+        # Renew an existing dynamic mapping on the same tunnel and port.
+        if (!$port -and $previous -and $previous.Key -ceq $Key -and
+            $previous.Port -eq $State['Listening'] -and
+            [PortSyncLocal.Pmp]::Usable($previous.Start,$previous.Expires,$now,$previous.Clock.Elapsed)) {
+            $port=$previous.Port
+        }
+        $lease=Request-PmpLease $Vpn $opt.Gateway $port ([int]$State['Listening']) $opt.Port
+        $port=$lease.Port
+        $ttl=$lease.Lifetime
+        $now=[datetimeoffset]::UtcNow
+        $clock.Restart()
+        $duration=$ttl/2
+    }
+    $State.Native=[pscustomobject]@{Port=$port;Key=$Key;Name=$Vpn.Name;IP=$Vpn.IP;Start=$now;Clock=$clock;Duration=$duration
+        Renew=$now.AddSeconds($duration);Expires=$now.AddSeconds($ttl)}
+    return $State.Native
+}
+
+function Get-ClientPin([string]$Path) {
+    if (!$Path -or $Path.Length -gt 248 -or $Path -notmatch '\A[A-Za-z]:\\.+\\qbittorrent\.exe\z') {
+        Stop-Sync 'Choose a full local path ending in qbittorrent.exe.'
+    }
+    Initialize-BackupEngine
+    try {
+        $stream=[PortSyncBackup.CopyJob]::OpenPrivate($Path,$false)
+        try {
+            if ($stream.Length -gt 512MB) { throw 'Size' }
+            return (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash
+        } finally { $stream.Dispose() }
+    } catch { Stop-Sync 'Cannot verify the selected qBittorrent executable. Use a regular file on a fixed local drive without links.' }
+}
+
+
+function Test-RestartDue($Worker,[string]$Label) {
+    if (!$Worker['RestartPolicy']) {
+        Initialize-BackupEngine
+        $Worker.RestartPolicy=[PortSyncLocal.RestartPolicy]::new()
+        $Worker.RestartClock=[Diagnostics.Stopwatch]::StartNew()
+    }
+    $enabled=$Worker.Options.Restart -and !$Worker.Options.ClientPath
+    return $Worker.RestartPolicy.Observe($Label,$enabled,$Worker.Owner,$Worker.Tunnel.Key,$Worker.Forwarded,$Worker.RestartClock.Elapsed)
+}
+
+function Get-RestartArguments([string]$CommandLine,[string]$Executable) {
+    Initialize-BackupEngine
+    $result=[PortSyncLocal.RestartPolicy]::Arguments($CommandLine,$Executable)
+    if ($null -eq $result) {
+        Stop-Sync 'Restart skipped. Use the standard client alone or its built-in Start with Windows option. Other arguments cannot be replayed safely.'
+    }
+    return $result
+}
+
+function Invoke-ClientRestart($Worker,$Mapping,$Stop=$null) {
+    if ($Stop -and $Stop.WaitOne(0)) { return }
+    $number=[int]($Worker.Owner.Split('/')[0])
+    $proc=Get-Process -Id $number -ErrorAction Stop
+    try {
+        $exe=Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'qBittorrent\qbittorrent.exe'
+        $cmd=Get-CimInstance Win32_Process -Filter "ProcessId=$number" -ErrorAction Stop
+        $restartArgs=Get-RestartArguments $cmd.CommandLine $exe
+        if ($proc.Path -ne $exe -or
+            $Worker.Owner -cne ('{0}/{1}' -f $proc.Id,$proc.StartTime.Ticks) -or
+            (Get-SafePort $Worker.Session $Mapping) -ne $Mapping.Port) {
+            Stop-Sync 'Restart skipped. The standard client process or verified port changed.'
+        }
+        if ($Stop -and $Stop.WaitOne(0)) { return }
+        Invoke-LocalApi $Worker.Session 'app/shutdown' '' -State $Worker.Tunnel -Mapping $Mapping
+        $result=[PortSyncLocal.ShutdownWait]::Wait($proc,$Stop)
+        if ($result -eq 'Cancelled') { return }
+        if ($result -eq 'TimedOut') {
+            Stop-Sync 'qBittorrent is still closing after 60 seconds. If it exits later, open it manually. No forced exit or second launch attempted.'
+        }
+        if (Get-ClientIdentity) { return }
+        $vpn=Get-SourceTunnel $Worker.Options
+        if (!$vpn -or ('{0}|{1}|{2}' -f $vpn.Id,$vpn.Name,$vpn.IP) -cne $Mapping.Key) {
+            Stop-Sync 'The VPN changed during shutdown. Reconnect and open qBittorrent manually.'
+        }
+        $start=[Diagnostics.ProcessStartInfo]::new($exe)
+        $start.UseShellExecute=$false
+        $start.Arguments=$restartArgs
+        $start.WorkingDirectory=[IO.Path]::GetDirectoryName($exe)
+        if (($Stop -and $Stop.WaitOne(0)) -or (Get-ClientIdentity)) { return }
+        $child=[Diagnostics.Process]::Start($start)
+        $child.Dispose()
+    } finally { $proc.Dispose() }
+}
+
+function Get-InboundEvidence($Worker) {
+    try {
+        $owner=[int]($Worker.Owner.Split('/')[0])
+        $tunnel=Get-SourceTunnel $Worker.Options
+        if (!$tunnel) { return 'Tunnel unavailable.' }
+        $active=@(Get-NetTCPConnection -State Established -LocalPort $Worker.Listening -LocalAddress $tunnel.IP -OwningProcess $owner -ErrorAction SilentlyContinue)
+        if ($active.Count) { return 'Active TCP connection on this VPN port. External reachability untested.' }
+        return 'No active TCP connection on this port. External reachability unknown.'
+    } catch { return 'Local TCP sample unavailable.' }
+}
 function ConvertTo-WebBinding {
     param([string]$Address)
     if ($Address -cin @('*','0.0.0.0','::')) { return '*' }
@@ -299,12 +465,14 @@ function Get-CurrentSessionId {
     finally { $self.Dispose() }
 }
 
-function Get-WebListener {
-    param([ValidateRange(1024,65535)][int]$Port)
-    $listeners=$null
+function Get-NativeListeners([int]$Port) {
     if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT -and ('PortSyncLocal.Listener' -as [type])) {
-        try { $listeners=[PortSyncLocal.Listener]::ForPort($Port) } catch { $listeners=$null }
+        try { return ,([PortSyncLocal.Listener]::ForPort($Port)) } catch { return $null }
     }
+}
+function Get-WebListener {
+    param([ValidateRange(1024,65535)][int]$Port,$Pin=$null)
+    $listeners=Get-NativeListeners $Port
     try {
         if ($null -eq $listeners) { $listeners = @(Get-NetTCPConnection -State Listen -LocalPort $Port -ErrorAction Stop) }
         if (!$listeners.Count) { throw 'No listener' }
@@ -320,13 +488,33 @@ function Get-WebListener {
     if ($binding -notin @('127.0.0.1','*') -and !(Test-LocalIPv4 $binding)) {
         Stop-Sync 'The Web UI address must belong to an active adapter on this PC.'
     }
-    $proc = Get-Process -Id $listeners[0].OwningProcess -ErrorAction Stop
+    $proc=$null
     try {
+        try {
+            $proc=Get-Process -Id $listeners[0].OwningProcess -ErrorAction Stop
+            $image=$proc.Path
+            $started=$proc.StartTime
+            $sessionId=$proc.SessionId
+            if (!$image -or !$started) { throw 'Unavailable' }
+        } catch {
+            Stop-Sync 'Cannot inspect the Web UI owner. Run qBittorrent and qBitKeep as the same non-administrator Windows user. If qBittorrent just restarted, retry.'
+        }
         $expected = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'qBittorrent\qbittorrent.exe'
-        if ($proc.Path -ne $expected -or $proc.SessionId -ne (Get-CurrentSessionId)) {
+        if ($Pin -and $Pin['ClientPath']) {
+            $expected=$Pin.ClientPath
+            $identity='{0}/{1}' -f $proc.Id,$started.Ticks
+            if ($image -ine $expected) { Stop-Sync 'This listener does not belong to the selected portable client.' }
+            $cached=Get-Variable -Scope Script -Name VerifiedPortable -ValueOnly -ErrorAction SilentlyContinue
+            $token=$identity+'|'+$expected+'|'+$Pin.ClientHash
+            if ($cached -cne $token) {
+                if ((Get-ClientPin $expected) -cne $Pin.ClientHash) { Stop-Sync 'Portable executable changed. Verify its source and pin it again using -Install -ClientPath.' }
+                $script:VerifiedPortable=$token
+            }
+        }
+        if ($image -ne $expected -or $sessionId -ne (Get-CurrentSessionId)) {
             Stop-Sync 'The listener is not the standard qBittorrent installation in this Windows session.'
         }
-        return @{ Address=$binding; Owner=('{0}/{1}' -f $proc.Id,$proc.StartTime.Ticks) }
+        return @{ Address=$binding; Owner=('{0}/{1}' -f $proc.Id,$started.Ticks) }
     } finally {
         if ($proc -is [IDisposable]) { $proc.Dispose() }
     }
@@ -334,7 +522,8 @@ function Get-WebListener {
 
 function Assert-Listener {
     param($Session)
-    $listener=Get-WebListener $Session.Port
+    $pin=if ($Session -is [hashtable]) { $Session['Pin'] }
+    $listener=Get-WebListener $Session.Port $pin
     if ($listener.Address -cne $Session.Address) {
         if ($listener.Address -eq '*') {
             Stop-Sync 'qBittorrent listens on all interfaces. For a dedicated local Web UI set Tools > Options > Web UI > IP address to 127.0.0.1, apply and retry. For intentional VM access restrict the firewall first and specify -WebUiAddress "*".'
@@ -463,15 +652,18 @@ function Assert-WebCookie($Session,$Route,$status) {
 }
 
 function Invoke-LocalApi {
-    param($Session, [ValidateSet('app/preferences','app/networkInterfaceList','transfer/info','app/setPreferences','auth/login','auth/logout')][string]$Route,
+    param($Session, [ValidateSet('app/preferences','app/networkInterfaceList','transfer/info','app/setPreferences','app/shutdown','auth/login','auth/logout')][string]$Route,
           $Form, [switch]$Probe, $State, $Mapping)
     Assert-Listener $Session
     # Recheck after Windows listener inspection, immediately before the only write.
-    if ($Route -eq 'app/setPreferences') { Assert-SameMapping $State $Mapping }
+    if ($Route -eq 'app/shutdown' -and (!$State -or !$State.Options['Restart'] -or $State.Options['ClientPath'])) {
+        Stop-Sync 'Automatic shutdown was not authorized for this client.'
+    }
+    if ($Route -in 'app/setPreferences','app/shutdown') { Assert-SameMapping $State $Mapping }
     $path = "api/v2/$Route"
     $body = $response = $null
     try {
-        if ($Route -in @('auth/login','auth/logout','app/setPreferences')) {
+        if ($Route -in @('auth/login','auth/logout','app/setPreferences','app/shutdown')) {
             if ($Route -eq 'auth/login') {
                 if ($Form -isnot [byte[]] -or !$Form.Length) { Stop-Sync 'Invalid Web UI login form.' }
                 $body=[Net.Http.ByteArrayContent]::new($Form)
@@ -485,7 +677,8 @@ function Invoke-LocalApi {
         }
         $status = [int]$response.StatusCode
         if ($Probe) {
-            if ($status -eq 200 -and $Route -eq 'app/preferences' -and ([int]$Session['Skip'] -band 256)) {
+            Initialize-BackupEngine
+            if ($status -eq 200 -and $Route -eq 'app/preferences' -and ([int]$Session['Skip'] -band [int][PortSyncLocal.WebExceptionFlags]::LocalLogin)) {
                 # qBittorrent grants this PC access without login. Never submit
                 # credentials. Confirm the grant again in Get-SafePort before sync.
                 Assert-WebCookie $Session $Route $status
@@ -540,7 +733,7 @@ function Invoke-LocalApi {
             $Session.LoggedIn = $true
             return
         }
-        if ($status -eq 204 -and $Route -in @('app/setPreferences','auth/logout')) { return }
+        if ($status -eq 204 -and $Route -in @('app/setPreferences','auth/logout','app/shutdown')) { return }
         if ($status -ne 200) {
             $tip=switch ($status) {
                 { $_ -in @(401,403) } { 'Session expired or denied. Verify cookie and Host header settings.' }
@@ -640,7 +833,7 @@ function Test-PrivateClientEntry($Preferences,$Session) {
 }
 
 function Get-SafePort {
-    param($Session, $Mapping)
+    param($Session, $Mapping, $RepairState=$null, [switch]$InspectOnly)
     $interfaces = @(Invoke-LocalApi $Session 'app/networkInterfaceList')
     $prefs = Invoke-LocalApi $Session 'app/preferences'
     foreach ($field in 'web_ui_address','web_ui_port','current_network_interface','current_interface_address','listen_port') {
@@ -664,34 +857,39 @@ function Get-SafePort {
         web_ui_host_header_validation_enabled='Enable Host header validation in Web UI settings.'
         web_ui_clickjacking_protection_enabled='Enable clickjacking protection in Web UI settings.'
     }
+    Initialize-BackupEngine
     $skips=if ($Session -is [hashtable]) { [int]$Session['Skip'] } else { 0 }
     # A whitelist edit can exempt an already signed-in watcher. Check the
     # actual address used here even if the existing session cookie still works.
-    if (!($skips -band 256)) {
+    if (!($skips -band [int][PortSyncLocal.WebExceptionFlags]::LocalLogin)) {
         $kind=Get-LoginConflict $Session $prefs
         if ($kind) { Stop-AccessConflict $kind }
     }
-    $optional=@{upnp=1;web_ui_upnp=2;web_ui_reverse_proxy_enabled=4;web_ui_clickjacking_protection_enabled=8
-        web_ui_csrf_protection_enabled=64;web_ui_host_header_validation_enabled=128}
+    $optional=@{upnp=[int][PortSyncLocal.WebExceptionFlags]::TorrentUPnP;web_ui_upnp=[int][PortSyncLocal.WebExceptionFlags]::WebUPnP;web_ui_reverse_proxy_enabled=[int][PortSyncLocal.WebExceptionFlags]::ReverseProxy;web_ui_clickjacking_protection_enabled=[int][PortSyncLocal.WebExceptionFlags]::Clickjacking
+        web_ui_csrf_protection_enabled=[int][PortSyncLocal.WebExceptionFlags]::CSRF;web_ui_host_header_validation_enabled=[int][PortSyncLocal.WebExceptionFlags]::HostHeader}
     $problems=foreach ($field in $rules.Keys) {
         if ($optional.ContainsKey($field) -and ($skips -band $optional[$field])) { continue }
         $required=$field -like '*_protection_enabled' -or $field -eq 'web_ui_host_header_validation_enabled'
         if (!$prefs.PSObject.Properties[$field] -or $prefs.$field -isnot [bool]) {
             "Unsupported or missing Web UI preference ($field)."
-        } elseif ($field -eq 'bypass_local_auth' -and ($skips -band 256)) {
+        } elseif ($field -eq 'bypass_local_auth' -and ($skips -band [int][PortSyncLocal.WebExceptionFlags]::LocalLogin)) {
             continue
         } elseif ($field -eq 'bypass_auth_subnet_whitelist_enabled' -and $prefs.$field) {
-            if (!($skips -band 16)) { Stop-AccessConflict 'Whitelist' }
-            if (!($skips -band 32) -and !(Test-PrivateClientEntry $prefs $Session)) { Stop-AccessConflict 'Scope' }
+            if (!($skips -band [int][PortSyncLocal.WebExceptionFlags]::WebUIWhitelist)) { Stop-AccessConflict 'Whitelist' }
+            if (!($skips -band [int][PortSyncLocal.WebExceptionFlags]::WhitelistScope) -and !(Test-PrivateClientEntry $prefs $Session)) { Stop-AccessConflict 'Scope' }
         } elseif ($prefs.$field -ne $required) { $rules[$field] }
     }
     if ($problems) { Stop-Sync ($problems -join ' ') }
     if ($Session -is [hashtable] -and $Session['Anonymous']) {
         $loopback=$Session.Address -in @('127.0.0.1','*') -and $prefs.bypass_local_auth
-        $listed=($skips -band 48) -eq 48 -and $prefs.bypass_auth_subnet_whitelist_enabled
-        if (!($skips -band 256) -or !($loopback -or $listed)) {
+        $listed=($skips -band [int][PortSyncLocal.WebExceptionFlags]::UnrestrictedList) -eq [int][PortSyncLocal.WebExceptionFlags]::UnrestrictedList -and $prefs.bypass_auth_subnet_whitelist_enabled
+        if (!($skips -band [int][PortSyncLocal.WebExceptionFlags]::LocalLogin) -or !($loopback -or $listed)) {
             Stop-Sync 'Unexpected anonymous Web UI access. Check the localhost login and IP whitelist in qBittorrent.'
         }
+    }
+    $current = $prefs.listen_port
+    if (($current -isnot [int] -and $current -isnot [long]) -or $current -lt 0 -or $current -gt 65535) {
+        Stop-Sync 'Unrecognized listen_port in Web UI preferences.'
     }
     # Qt can report a Windows LUID instead of a GUID. Resolve the live Qt
     # identifier, never trust the saved display name by itself.
@@ -708,17 +906,39 @@ function Get-SafePort {
         Stop-Sync 'Wrong network interface. Bind qBittorrent to the selected VPN interface in Advanced.'
     }
     if ($prefs.current_interface_address -isnot [string] -or ($prefs.current_interface_address -and $prefs.current_interface_address -cne '0.0.0.0' -and $prefs.current_interface_address -ne $Mapping.IP)) {
-        Stop-Sync 'The optional bind IP is stale. Keep the VPN interface selected and update its IP in Advanced.'
-    }
-    $current = $prefs.listen_port
-    if (($current -isnot [int] -and $current -isnot [long]) -or $current -lt 0 -or $current -gt 65535) {
-        Stop-Sync 'Unrecognized listen_port in Web UI preferences.'
+        $oldIp=$newIp=$null
+        if (!$RepairState -or $Session -isnot [hashtable] -or !$Session['Rebind'] -or $prefs.current_interface_address -isnot [string] -or
+            ![Net.IPAddress]::TryParse($prefs.current_interface_address,[ref]$oldIp) -or $oldIp.AddressFamily -ne 'InterNetwork' -or
+            ![Net.IPAddress]::TryParse($Mapping.IP,[ref]$newIp) -or $newIp.AddressFamily -ne 'InterNetwork') {
+            Stop-Sync 'The optional bind IP is stale. Keep the VPN interface selected and update its IP in Advanced.'
+        }
+        if (!$InspectOnly) {
+            if ($RepairState['LastRepair'] -and $RepairState.LastRepair.Elapsed.TotalMinutes -lt 5) {
+                Stop-Sync 'Binding repair is cooling down. Confirm the VPN address under Advanced.'
+            }
+            $RepairState.LastRepair=[diagnostics.stopwatch]::StartNew()
+            $form='json='+[Net.WebUtility]::UrlEncode((ConvertTo-Json @{current_interface_address=$newIp.ToString()} -Compress))
+            Invoke-LocalApi $Session 'app/setPreferences' $form -State $RepairState -Mapping $Mapping
+            return Get-SafePort $Session $Mapping
+        }
     }
     return [int]$current
 }
 
 function Assert-SameMapping {
     param($State, $Expected)
+    if ($State['Options'] -and $State.Options.Source -eq 'PMP') {
+        # Validation cannot acquire or renew a mapping. The next authorized
+        # watcher cycle handles renewal after fresh Web UI and tunnel checks.
+        $vpn=Get-SourceTunnel $State.Options
+        $lease=$State['Native']
+        if (!$vpn -or !$lease -or ![object]::ReferenceEquals($lease,$Expected) -or
+            ('{0}|{1}|{2}' -f $vpn.Id,$vpn.Name,$vpn.IP) -cne $lease.Key -or
+            ![PortSyncLocal.Pmp]::Usable($lease.Start,$lease.Expires,[datetimeoffset]::UtcNow,$lease.Clock.Elapsed)) {
+            Stop-Sync 'NAT-PMP lease expired or the VPN changed during sync. Waiting for a fresh check.'
+        }
+        return
+    }
     $actual = Get-VerifiedMapping $State
     if (!$actual -or $actual.Key -ne $Expected.Key -or $actual.Port -ne $Expected.Port -or
         $actual.Expires -le [datetimeoffset]::UtcNow.AddSeconds(2)) {
@@ -729,7 +949,8 @@ function Assert-SameMapping {
 function Sync-Mapping {
     param($Session, $State, $Mapping, [bool]$Preview)
     if ($Mapping.Port -eq $Session.Port) { Stop-Sync 'Forwarded port conflicts with the Web UI port.' }
-    $old = Get-SafePort $Session $Mapping
+    $old = if (!$Preview -and $State['Options'] -and $State.Options['Rebind']) { Get-SafePort $Session $Mapping $State }
+        else { Get-SafePort $Session $Mapping }
     Assert-SameMapping $State $Mapping
     if ($old -eq $Mapping.Port) { return 'Port already matches.' }
     if ($Preview) { return "Dry run: would change the listening port from $old to $($Mapping.Port)." }
@@ -743,6 +964,13 @@ function Sync-Mapping {
 }
 
 function Assert-Platform {
+    if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') {
+        Stop-Sync 'PowerShell language restrictions prevent loading the app. Contact your administrator.'
+    }
+    if ($PSVersionTable.PSEdition -eq 'Desktop' -and
+        (Get-ItemPropertyValue -LiteralPath 'HKLM:\SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full' -Name Release -ErrorAction SilentlyContinue) -lt 528040) {
+        Stop-Sync 'Windows PowerShell requires .NET Framework 4.8 or newer. Install supported Windows updates first.'
+    }
     if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT -or ![Environment]::Is64BitProcess) {
         Stop-Sync 'Use 64-bit PowerShell on Windows.'
     }
@@ -837,40 +1065,76 @@ function Resolve-WatcherPaths([string]$base,[string]$startup,[string]$sid) {
 function New-WatcherOptions {
     param([string]$Port,[string]$Address='127.0.0.1',[string]$Interval='5',[bool]$Hide=$false,[bool]$Motion=$true,[bool]$Alerts=$true,
         [string]$Source='Proton',[string]$Adapter='',[string]$FixedPort='0',[string]$PortFile='',
-        [string]$MaxAge='120',[ValidateRange(0,511)][int]$Skip=0,[bool]$Paused=$false,[switch]$PortOnlyMode)
+        [string]$MaxAge='120',[ValidateRange(0,511)][int]$Skip=0,[bool]$Paused=$false,[switch]$PortOnlyMode,
+        [string]$ClientPath='', [string]$ClientHash='', [bool]$Restart=$false, [bool]$Rebind=$false, [string]$Gateway='')
     if ($Port -cnotmatch '\A[1-9][0-9]{3,4}\z' -or [int]$Port -lt 1024 -or [int]$Port -gt 65535) {
         Stop-Sync 'Enter the Web UI port as a number from 1024 to 65535.'
     }
     if ($Interval -cnotmatch '\A(?:[2-9]|10)\z') { Stop-Sync 'Enter a check interval from 2 to 10 seconds.' }
-    if ($Source -cnotin @('Proton','Fixed','File','Backups')) { Stop-Sync 'Choose a supported port source.' }
-    if ($Source -in @('Fixed','File')) {
+    if ($Source -cnotin @('Proton','Fixed','File','Backups','PIA','PMP')) { Stop-Sync 'Choose a supported port source.' }
+    if ($Source -in @('Fixed','File','PIA','PMP')) {
         if (!$Adapter -or $Adapter.Length -gt 128 -or $Adapter.Trim() -cne $Adapter -or $Adapter -match '[\p{Cc}\p{Cf}]') {
             Stop-Sync 'Enter the exact Windows name of your VPN network adapter.'
         }
     } else { $Adapter='' }
-    if ($Source -eq 'Fixed') {
+    if ($Source -eq 'PMP' -and (!$FixedPort -or $FixedPort -ceq '0')) {
+        $FixedPort=0
+    } elseif ($Source -in 'Fixed','PMP') {
         if ($FixedPort -cnotmatch '\A[1-9][0-9]{3,4}\z' -or [int]$FixedPort -lt 1024 -or [int]$FixedPort -gt 65535) {
             Stop-Sync 'Enter the fixed port assigned by your VPN, from 1024 to 65535.'
         }
         if (!$PortOnlyMode -and [int]$Port -eq [int]$FixedPort) { Stop-Sync 'Choose different ports for the Web UI and the VPN forward.' }
     } else { $FixedPort=0 }
+    if ($Source -ne 'PMP') { $Gateway='' }
     if ($Source -eq 'File') {
         Validate-PortPath $PortFile
         if ($MaxAge -cnotmatch '\A[1-9][0-9]{1,3}\z' -or [int]$MaxAge -lt 15 -or [int]$MaxAge -gt 3600) {
             Stop-Sync 'The provider file expiry must be 15 to 3600 seconds.'
         }
+    } elseif ($Source -eq 'PMP') {
+        $PortFile=''
+        if (!(Test-PmpGateway $Gateway)) { Stop-Sync 'Enter the private IPv4 address of the NAT-PMP gateway inside your VPN tunnel.' }
+        $MaxAge=120
     } else { $PortFile=''; $MaxAge=120 }
-    if (($Skip -band 32) -and !($Skip -band 16)) { Stop-Sync 'WhitelistScope also requires WebUIWhitelist.' }
+    if ($ClientPath -or $ClientHash) {
+        if ($ClientPath -notmatch '\A[A-Za-z]:\\.+\\qbittorrent\.exe\z' -or $ClientPath.Length -gt 248 -or $ClientHash -cnotmatch '\A[A-F0-9]{64}\z') {
+            Stop-Sync 'Invalid portable client pin. Reinstall with the trusted local executable.'
+        }
+        if ($Restart) { Stop-Sync 'Automatic restart is only supported for the standard installation.' }
+    }
+    Initialize-BackupEngine
+    if (($Skip -band [int][PortSyncLocal.WebExceptionFlags]::WhitelistScope) -and !($Skip -band [int][PortSyncLocal.WebExceptionFlags]::WebUIWhitelist)) { Stop-Sync 'WhitelistScope also requires WebUIWhitelist.' }
     if ($Source -eq 'Backups') { $Paused=$true; $Skip=0 }
     return @{Port=[int]$Port; Address=(ConvertTo-WebBinding $Address); Interval=[int]$Interval; Hide=$Hide; Motion=$Motion; Alerts=$Alerts
-        Source=$Source;Adapter=$Adapter;FixedPort=[int]$FixedPort;PortFile=$PortFile;MaxAge=[int]$MaxAge;Skip=$Skip;Paused=$Paused}
+        Source=$Source;Adapter=$Adapter;FixedPort=[int]$FixedPort;PortFile=$PortFile;MaxAge=[int]$MaxAge;Skip=$Skip;Paused=$Paused
+        Gateway=$Gateway;ClientPath=$ClientPath;ClientHash=$ClientHash;Restart=$Restart;Rebind=$Rebind}
 }
 
-function Get-ProfileHeader {
+function Get-ProfileHeader($Options) {
+    # One bounded, versioned JSON object followed by a newline and the login form.
+    # Canonical ASCII envelope keeps credential delimiters unambiguous.
+    $fields=[ordered]@{}
+    foreach ($key in 'Port','Address','Interval','Hide','Motion','Alerts','Source','Adapter','FixedPort',
+        'PortFile','Gateway','MaxAge','Skip','Paused','ClientPath','ClientHash','Restart','Rebind') {
+        $fields[$key]=$Options[$key]
+    }
+    $json=ConvertTo-Json $fields -Compress -Depth 2
+    return 'v6|'+[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json))
+}
+
+# Read-only migration checks for the old pipe-delimited formats.
+function Get-LegacyHeader {
     param($Options)
+    if ($Options['ClientPath'] -or $Options['Restart'] -or $Options['Rebind']) {
+        $basic=$Options.Clone()
+        $basic.Restart=$basic.Rebind=$false
+        $basic.ClientHash=$basic.ClientPath=''
+        $pathText=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($Options.ClientPath))
+        return (@('v5',$pathText,$Options.ClientHash,[int]$Options.Restart,[int]$Options.Rebind,(Get-LegacyHeader $basic)) -join '|')
+    }
     if ($Options['Source'] -and ($Options.Source -ne 'Proton' -or $Options.Paused -or $Options.Skip)) {
         $adapterText=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($Options.Adapter))
-        $pathText=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($Options.PortFile))
+        $pathText=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($(if ($Options.Source -eq 'PMP') { $Options.Gateway } else { $Options.PortFile })))
         return (@('v4',$Options.Port,$Options.Address,$Options.Interval,[int]$Options.Hide,[int]$Options.Motion,
             [int]$Options.Alerts,$Options.Source,$adapterText,$Options.FixedPort,$pathText,$Options.MaxAge,
             $Options.Skip,[int]$Options.Paused) -join '|')
@@ -903,7 +1167,7 @@ function Read-LoginBytes {
     $split = [Array]::IndexOf($Plain,[byte]10)
     $amp = [Array]::IndexOf($Plain,[byte]38)
     $none=($split -gt 0 -and $Plain.Length -eq $split+1)
-    if ($split -lt 4 -or $split -gt 4096 -or (!$none -and ($amp -lt ($split + 11) -or $Plain.Length -lt ($amp + 11) -or
+    if ($split -lt 4 -or $split -gt 8192 -or (!$none -and ($amp -lt ($split + 11) -or $Plain.Length -lt ($amp + 11) -or
         [Array]::LastIndexOf($Plain,[byte]38) -ne $amp -or
         [Array]::LastIndexOf($Plain,[byte]10) -ne $split -or $Plain -contains [byte]13 -or
         [Text.Encoding]::ASCII.GetString($Plain, $split+1, 9) -cne 'username=' -or
@@ -912,27 +1176,53 @@ function Read-LoginBytes {
     }
     $header=[Text.Encoding]::ASCII.GetString($Plain,0,$split)
     try {
-        if ($header.StartsWith('v4|')) {
-            $fields=$header.Split([char]124)
-            if ($fields.Length -ne 14) { throw 'Bad profile' }
-            $utf=[Text.UTF8Encoding]::new($false,$true)
-            $nic=$utf.GetString([Convert]::FromBase64String($fields[8]))
-            $path=$utf.GetString([Convert]::FromBase64String($fields[10]))
-            $options=New-WatcherOptions $fields[1] $fields[2] $fields[3] ($fields[4] -eq '1') ($fields[5] -eq '1') ($fields[6] -eq '1') $fields[7] $nic $fields[9] $path $fields[11] $fields[12] ($fields[13] -eq '1')
-            if ((Get-ProfileHeader $options) -cne $header) { throw 'Bad profile' }
-        } elseif ($header -cmatch '\A[0-9]{4,5}\z') {
-            # Original port-only header. Preserve the loopback-only default.
-            $options=New-WatcherOptions $header
-        } elseif ($header -cmatch '\Av3\|([0-9]+)\|([0-9.*]+)\|([0-9]+)\|([01])\|([01])\|0\z') {
-            $options=New-WatcherOptions $Matches[1] $Matches[2] $Matches[3] ($Matches[4] -eq '1') ($Matches[5] -eq '1') $false
-            if ((Get-ProfileHeader $options) -cne $header) { throw 'Bad profile' }
-        } elseif ($header -cmatch '\Av2\|([0-9]+)\|([0-9.*]+)\|([0-9]+)\|([01])\|([01])\z') {
-            $options=New-WatcherOptions $Matches[1] $Matches[2] $Matches[3] ($Matches[4] -eq '1') ($Matches[5] -eq '1')
-            if ((Get-ProfileHeader $options) -cne $header) { throw 'Bad profile' }
-        } else { throw 'Bad profile' }
+        if ($header.StartsWith('v6|')) {
+            Initialize-BackupEngine
+            $values=[PortSyncLocal.ProfileHeader]::Decode($header)
+            $options=New-WatcherOptions @values
+            # Reject ignored fields or coerced values. JSON order and escaping
+            # depend on the host, so compare the decoded scalars.
+            foreach ($field in $values.Keys) {
+                if (![object]::Equals($values[$field],$options[$field])) { throw 'Bad profile' }
+            }
+        } else {
+            $originalHeader=$header
+            $extras=@{}
+            if ($header.StartsWith('v5|')) {
+                $prefix=$header -csplit '\|',6
+                if ($prefix.Length -ne 6) { throw 'Bad profile' }
+                $extras=@{ClientPath=[Text.UTF8Encoding]::new($false,$true).GetString([Convert]::FromBase64String($prefix[1]))
+                    ClientHash=$prefix[2];Restart=$prefix[3] -ceq '1';Rebind=$prefix[4] -ceq '1'}
+                $header=$prefix[5]
+            }
+            if ($header.StartsWith('v4|')) {
+                $fields=$header.Split([char]124)
+                if ($fields.Length -ne 14) { throw 'Bad profile' }
+                $utf=[Text.UTF8Encoding]::new($false,$true)
+                $nic=$utf.GetString([Convert]::FromBase64String($fields[8]))
+                $path=$utf.GetString([Convert]::FromBase64String($fields[10]))
+                $gateway=if ($fields[7] -eq 'PMP') { $path } else { '' }
+                $options=New-WatcherOptions $fields[1] $fields[2] $fields[3] ($fields[4] -eq '1') ($fields[5] -eq '1') ($fields[6] -eq '1') $fields[7] $nic $fields[9] $path $fields[11] $fields[12] ($fields[13] -eq '1') -Gateway $gateway
+                if ((Get-LegacyHeader $options) -cne $header) { throw 'Bad profile' }
+            } elseif ($header -cmatch '\A[0-9]{4,5}\z') {
+                # Original port-only header. Preserve the loopback-only default.
+                $options=New-WatcherOptions $header
+            } elseif ($header -cmatch '\Av3\|([0-9]+)\|([0-9.*]+)\|([0-9]+)\|([01])\|([01])\|0\z') {
+                $options=New-WatcherOptions $Matches[1] $Matches[2] $Matches[3] ($Matches[4] -eq '1') ($Matches[5] -eq '1') $false
+                if ((Get-LegacyHeader $options) -cne $header) { throw 'Bad profile' }
+            } elseif ($header -cmatch '\Av2\|([0-9]+)\|([0-9.*]+)\|([0-9]+)\|([01])\|([01])\z') {
+                $options=New-WatcherOptions $Matches[1] $Matches[2] $Matches[3] ($Matches[4] -eq '1') ($Matches[5] -eq '1')
+                if ((Get-LegacyHeader $options) -cne $header) { throw 'Bad profile' }
+            } else { throw 'Bad profile' }
+            if ($extras.Count) {
+                foreach ($field in $extras.Keys) { $options[$field]=$extras[$field] }
+                $options=New-WatcherOptions @options
+                if ((Get-LegacyHeader $options) -cne $originalHeader) { throw 'Bad profile' }
+            }
+        }
     } catch { Stop-Sync 'Invalid saved Web UI settings. Run -Install again.' }
     if ((!$none -and $options.Source -eq 'Backups') -or
-        ($none -and $options.Source -ne 'Backups' -and !($options.Skip -band 256))) { Stop-Sync 'Invalid saved login. Run -Install again.' }
+        ($none -and $options.Source -ne 'Backups' -and !($options.Skip -band [int][PortSyncLocal.WebExceptionFlags]::LocalLogin))) { Stop-Sync 'Invalid saved login. Run -Install again.' }
     $login = @{ Port=$options.Port; Options=$options }
     if (!$HeaderOnly) {
         $login.Form=[byte[]]::new($Plain.Length-$split-1)
@@ -970,7 +1260,7 @@ function Set-ProfileOptions {
             Stop-Sync 'Another session changed these settings. Restart the watcher.'
         }
         $start=[Array]::IndexOf($plain,[byte]10)
-        if ($start -eq $plain.Length-1 -and $Next.Source -ne 'Backups' -and !($Next.Skip -band 256)) {
+        if ($start -eq $plain.Length-1 -and $Next.Source -ne 'Backups' -and !($Next.Skip -band [int][PortSyncLocal.WebExceptionFlags]::LocalLogin)) {
             Stop-Sync 'Enable login in qBittorrent and use General > Update Web UI login before requiring a saved login.'
         }
         $header=[Text.Encoding]::ASCII.GetBytes((Get-ProfileHeader $Next))
@@ -990,23 +1280,18 @@ function Write-ProtectedProfile($Paths,[byte[]]$blob) {
     Assert-InstallPaths $Paths
     if ($blob.Length -gt 65536) { Stop-Sync 'Settings would exceed the saved profile size limit.' }
     # Replace the encrypted file atomically. Never write a plaintext copy.
-    $temp=Join-Path $Paths.Root ([IO.Path]::GetRandomFileName())
-    $stream=[PortSyncBackup.CopyJob]::OpenPrivate($temp,$true)
-    try {
-        try { $stream.Write($blob,0,$blob.Length); $stream.Flush($true) }
-        finally { $stream.Dispose() }
-        [IO.File]::Replace($temp,$Paths.Profile,[NullString]::Value)
-    } finally { if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) } }
+    [PortSyncBackup.CopyJob]::WritePrivateAtomic($Paths.Profile,$blob)
 }
 
 function Get-SetupLogin {
-    param([int]$Port,$Options,$Credentials=$null)
+    param([int]$Port,$Options,[Management.Automation.PSCredential]$Credentials=$null)
     if (!$Options) { $Options=New-WatcherOptions $Port }
     if ($Options.Source -eq 'Backups') { return ,(Protect-Login ([byte[]]::new(0)) $Port $Options) }
     $vpn = Get-SourceTunnel $Options
     if (!$vpn -and $Options.Source -ne 'Proton') { Stop-Sync 'Connect the selected VPN. Check its exact Windows adapter name and ensure it has one usable IPv4 address.' }
     if (!$vpn) { Stop-Sync 'For setup only, connect Proton VPN to a P2P server first.' }
     $session = New-LocalSession $Port $Options.Address
+    $session.Pin=$Options
     $session.Skip=$Options.Skip
     $form=$null
     try {
@@ -1016,7 +1301,7 @@ function Get-SetupLogin {
             $null=Get-SafePort $session $vpn
             return ,(Protect-Login ([byte[]]::new(0)) $Port $Options)
         }
-        $form = if ($Credentials) { ConvertTo-LoginForm $Credentials.User $Credentials.Secret } else { Read-LoginForm }
+        $form = if ($Credentials) { ConvertTo-LoginForm $Credentials.UserName $Credentials.Password } else { Read-LoginForm }
         Invoke-LocalApi $session 'auth/login' $form
         $null = Get-SafePort $session $vpn
         return ,(Protect-Login $form $Port $Options)
@@ -1055,9 +1340,13 @@ function Reset-WatchSession {
     param($Worker)
     Close-LocalSession $Worker.Session
     $Worker.Peer = $null
+    if ($Worker['RestartPolicy']) { $Worker.RestartPolicy.Interrupt() }
+    $Worker.SampleClock=$null
     $Worker.Session = $null
     $Worker.Last = ''
     $Worker.Listening = 0
+    $Worker.Forwarded = 0
+    $Worker.Expires = [datetimeoffset]::MinValue
 }
 
 function Get-ClientIdentity {
@@ -1078,45 +1367,7 @@ function Get-ClientIdentity {
 
 function New-NetworkPulse {
     # Native event threads have no PowerShell runspace. Only signal the worker.
-    if (!('PortSyncDesktop.NetworkPulse' -as [type])) {
-        # bundle: NetworkPulse.cs
-        Add-Type -TypeDefinition @'
-using System;
-using System.Threading;
-using System.Net.NetworkInformation;
-namespace PortSyncDesktop {
-    public sealed class NetworkPulse : IDisposable {
-        public readonly AutoResetEvent Signal = new AutoResetEvent(false);
-        readonly object gate = new object();
-        readonly Timer timer;
-        bool closed;
-        public NetworkPulse() {
-            timer = new Timer(Notify, null, Timeout.Infinite, Timeout.Infinite);
-            try { NetworkChange.NetworkAddressChanged += Changed; }
-            catch { timer.Dispose(); Signal.Dispose(); throw; }
-        }
-        void Changed(object sender, EventArgs args) {
-            lock (gate) {
-                if (!closed) timer.Change(1500, Timeout.Infinite);
-            }
-        }
-        void Notify(object state) {
-            lock (gate) {
-                if (!closed) Signal.Set();
-            }
-        }
-        public void Dispose() {
-            lock (gate) {
-                if (closed) return;
-                closed = true;
-            }
-            try { NetworkChange.NetworkAddressChanged -= Changed; }
-            finally { timer.Dispose(); Signal.Dispose(); }
-        }
-    }
-}
-'@
-    }
+    Initialize-BackupEngine
     return [PortSyncDesktop.NetworkPulse]::new()
 }
 
@@ -1143,7 +1394,7 @@ function Get-PeerSample($Session,[int]$Port) {
 
 
 function Invoke-WatchCycle {
-    param($Worker, $Paths, [int]$Port)
+    param($Worker, $Paths, [int]$Port, $Stop=$null)
     $Worker.AccessIssue=$null
     $Worker.Delay = $Worker.Options.Interval
     if ($Worker.Blocked) {
@@ -1169,13 +1420,17 @@ function Invoke-WatchCycle {
             $Worker.Owner = [string]$owner
         }
         if (!$owner) {
+            $Worker.Tunnel.Native=$null
             $Worker.Tunnel.Key = ''
             return 'Waiting for qBittorrent.'
         }
         $stage=if ($Worker.Options.Source -eq 'Proton') { 'reading the Proton adapter and client log' }
             else { 'checking the configured VPN adapter and port source' }
         $previousTunnel = $Worker.Tunnel.Key
-        $mapping = Get-VerifiedMapping $Worker.Tunnel
+        $pmp=$Worker.Options.Source -eq 'PMP'
+        $Worker.Tunnel.Preflight=$pmp
+        try { $mapping = Get-VerifiedMapping $Worker.Tunnel }
+        finally { $Worker.Tunnel.Preflight=$false }
         if ($Worker.Session -and $previousTunnel -ne $Worker.Tunnel.Key) {
             Reset-WatchSession $Worker
         }
@@ -1194,8 +1449,11 @@ function Invoke-WatchCycle {
             if ($Worker.Options.Source -ne 'Proton') { return 'Waiting for a current provider port.' }
             return 'Waiting for a fresh Proton port refresh.'
         }
-        $Worker.Forwarded = $mapping.Port
-        $Worker.Expires = $mapping.Expires
+        # Never publish a preflight as a lease, even on an error or timeout.
+        if (!$pmp -or $mapping.Expires -ne [datetimeoffset]::MaxValue) {
+            $Worker.Forwarded = $mapping.Port
+            $Worker.Expires = $mapping.Expires
+        }
         $Worker.Tunnel.Name = $mapping.Name
         $id = '{0}/{1}/{2}' -f $mapping.Key,$mapping.Port,$mapping.Expires.UtcDateTime.Ticks
         # Limit caching to 15 s. At slower intervals refresh before the
@@ -1215,6 +1473,7 @@ function Invoke-WatchCycle {
             $stage='opening the local Web UI listener'
             $Worker.Session = New-LocalSession $Port $Worker.Options.Address
             $Worker.Session.Owner = $owner
+            $Worker.Session.Pin=$Worker.Options
             $Worker.Session.Skip=$Worker.Options.Skip
             Invoke-LocalApi $Worker.Session 'app/preferences' -Probe
             if (!$Worker.Session['Anonymous']) {
@@ -1234,8 +1493,28 @@ function Invoke-WatchCycle {
             }
         }
         $stage='checking Web UI preferences, VPN binding and listening port'
+        $Worker.Session.Rebind=$Worker.Options.Rebind
+        if ($pmp) {
+            $Worker.Tunnel.Listening=Get-SafePort $Worker.Session $mapping $Worker.Tunnel -InspectOnly
+            $Worker.Tunnel.Authorized=$mapping.Key
+            try { $lease=Get-VerifiedMapping $Worker.Tunnel } finally { $Worker.Tunnel.Authorized=$false }
+            if (!$lease -or $lease.Key -ne $mapping.Key) { Stop-Sync 'NAT-PMP tunnel changed. Waiting for a fresh lease.' }
+            $mapping=$lease
+            $Worker.Forwarded=$lease.Port
+            $Worker.Expires=$mapping.Expires
+            $id='{0}/{1}/{2}' -f $mapping.Key,$mapping.Port,$mapping.Expires.UtcDateTime.Ticks
+        }
         $null = Sync-Mapping $Worker.Session $Worker.Tunnel $mapping $false
         # Sync-Mapping returns only after observing a matching listening port.
+        if ($Worker.Options.Restart -and (!$Worker['SampleClock'] -or $Worker.SampleClock.Elapsed.TotalSeconds -ge 30)) {
+            $Worker.SampleClock=[Diagnostics.Stopwatch]::StartNew()
+            $Worker.Peer=Get-PeerSample $Worker.Session $mapping.Port
+            if (Test-RestartDue $Worker $Worker.Peer.Label) {
+                Invoke-ClientRestart $Worker $mapping $Stop
+                Reset-WatchSession $Worker
+                return 'Requested one clean restart. Waiting for qBittorrent.'
+            }
+        }
         $verifiedAt = [datetimeoffset]::UtcNow
         if ($verifiedAt -lt $now -or $verifiedAt -ge $mapping.Expires) {
             $Worker.Last = ''
@@ -1248,6 +1527,7 @@ function Invoke-WatchCycle {
         $Worker.Failures = 0
         return 'Port verified.'
     } catch {
+        if ('PortSyncLocal.Diagnostics' -as [type]) { [PortSyncLocal.Diagnostics]::Record('Poll',$_.Exception) }
         $reason = "Check failed while $stage. Retrying automatically."
         $Worker.AccessIssue=$_.Exception.Data['AccessIssue']
         if ($_.Exception.Data['PortSync']) { $reason = $_.Exception.Message -replace '^qBitKeep: ','' }
@@ -1276,19 +1556,8 @@ function Set-WatchState {
     }
     if ($Text -eq $Worker.Code) { return }
     # A single current message, with no history, addresses, ports or credentials.
-    $dir = [IO.Path]::GetDirectoryName($Paths.State)
-    $temp = Join-Path $dir ([IO.Path]::GetRandomFileName())
-    $stream = [IO.File]::Open($temp, 'CreateNew', 'Write', 'None')
-    try {
-        try {
-            $bytes = [Text.Encoding]::UTF8.GetBytes($Text)
-            $stream.Write($bytes, 0, $bytes.Length)
-        } finally { $stream.Dispose() }
-        if ([IO.File]::Exists($Paths.State)) { [IO.File]::Replace($temp, $Paths.State, [NullString]::Value) }
-        else { [IO.File]::Move($temp, $Paths.State) }
-    } finally {
-        if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) }
-    }
+    Initialize-BackupEngine
+    [PortSyncBackup.CopyJob]::WritePrivateAtomic($Paths.State,[Text.Encoding]::UTF8.GetBytes($Text))
     $Worker.Code = $Text
     Write-Host $Text
 }
@@ -1335,8 +1604,8 @@ function Get-WatchState {
     param($Paths)
     if ([IO.File]::Exists($Paths.State)) {
         # Allow the worker to atomically replace the file during -Status and startup.
-        $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
-        $stream = [IO.File]::Open($Paths.State,'Open','Read',$share)
+        Initialize-BackupEngine
+        $stream = [PortSyncBackup.CopyJob]::OpenShared($Paths.State)
         try {
             if ($stream.Length -gt 4096) { Stop-Sync 'Unexpected local status file size.' }
             $reader = [IO.StreamReader]::new($stream)
@@ -1384,7 +1653,11 @@ function New-TraySnapshot {
         $detail='A local port file must be refreshed after connecting and before its expiry. Check the provider helper.'
     } elseif ($confirmed -and $Worker.Options.Source -ne 'Proton') {
         $summary='Ports match'
-        $detail='qBittorrent matches the selected port. Forwarding at the provider is unconfirmed.'
+        $detail=switch ($Worker.Options.Source) {
+            'PMP' { 'VPN gateway granted TCP and UDP leases. Local port and adapter verified.' }
+            'PIA' { 'PIA reported this port. Local port and adapter verified.' }
+            default { 'qBittorrent matches the selected port. Forwarding at the provider is unconfirmed.' }
+        }
     } elseif ($confirmed) {
         $summary = 'Proton VPN and qBittorrent use the same port.'
         $detail = $summary
@@ -1445,15 +1718,1502 @@ function New-TraySnapshot {
 # Keep all native calls and artwork self-contained, with no downloaded assets.
 function Initialize-TrayGraphics {
     Initialize-BackupEngine
-    if ('PortSyncDesktop.Native' -as [type]) { return }
-    # bundle: Tray.cs
-    Add-Type -TypeDefinition @'
+
+}
+
+function Get-TrayArtwork {
+    param([bool]$Verified=$false,[int]$Size=16)
+    Initialize-TrayGraphics
+    return ,([PortSyncDesktop.Native]::Artwork($Verified,$Size))
+}
+
+function Initialize-BackupEngine {
+    if ('PortSyncBackup.CopyJob' -as [type]) { return }
+    # bundle: Storage.cs
+    $compilerOptions=@{}
+    if ($PSVersionTable.PSEdition -eq 'Desktop') {
+        $compilerOptions.ReferencedAssemblies=@('System.dll','System.Core.dll','System.Xml.dll','System.Runtime.Serialization.dll')
+    }
+    Add-Type @compilerOptions -TypeDefinition @'
 using System;
-using System.IO;
-using System.Runtime.InteropServices;
+using System.Collections;
 using System.Collections.Generic;
+using System.IO;
+using System.Text;
+using System.Security.Cryptography;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+using System.Threading;
 using System.Text.RegularExpressions;
+
+namespace PortSyncLocal {
+    public sealed class Listener {
+        public string LocalAddress {get; private set;}
+        public int OwningProcess {get; private set;}
+        [DllImport("iphlpapi.dll",SetLastError=true)]
+        static extern uint GetExtendedTcpTable(IntPtr table,ref int length,bool ordered,int family,int kind,uint reserved);
+
+        // Ask Windows for local listening sockets only. Return just the
+        // configured Web UI port. Never retain results between API calls.
+        static void Read(int port,int family,List<Listener> found) {
+            int size=0;
+            const int listeners=3;
+            const uint insufficientBuffer=122, noData=232, notSupported=50;
+            const int ipv6=23;
+            uint status=GetExtendedTcpTable(IntPtr.Zero,ref size,false,family,listeners,0);
+            if (status==noData || (family==ipv6 && status==notSupported) || (status==0 && size<=4)) return;
+            if (status!=insufficientBuffer && status!=0) throw new IOException();
+            for (int attempt=0;attempt<3;attempt++) {
+                if (size<4 || size>4194304) throw new IOException();
+                int capacity=size;
+                IntPtr ptr=Marshal.AllocHGlobal(size);
+                try {
+                    uint result=GetExtendedTcpTable(ptr,ref size,false,family,listeners,0);
+                    if (result==insufficientBuffer) continue;
+                    if (result==noData || (family==ipv6 && result==notSupported) || (result==0 && size==0)) return;
+                    if (result!=0 || size>capacity || size<4) throw new IOException();
+                    // MIB_TCPROW_OWNER_PID and MIB_TCP6ROW_OWNER_PID.
+                    int count=Marshal.ReadInt32(ptr), stride=family==2?24:56;
+                    if (count<0 || count>(size-4)/stride) throw new IOException();
+                    for (int i=0;i<count;i++) {
+                        int off=4+i*stride, p=off+(family==2?8:20);
+                        if ((Marshal.ReadByte(ptr,p)*256+Marshal.ReadByte(ptr,p+1))!=port) continue;
+                        var addr=new byte[family==2?4:16];
+                        Marshal.Copy(IntPtr.Add(ptr,off+(family==2?4:0)),addr,0,addr.Length);
+                        found.Add(new Listener { LocalAddress=new System.Net.IPAddress(addr).ToString(),
+                            OwningProcess=Marshal.ReadInt32(ptr,off+stride-4) });
+                    }
+                    return;
+                } finally { Marshal.FreeHGlobal(ptr); }
+            }
+            throw new IOException();
+        }
+        public static Listener[] ForPort(int port) {
+            if (port<1024 || port>65535) throw new ArgumentOutOfRangeException("port");
+            var found=new List<Listener>();
+            Read(port,2,found);
+            Read(port,23,found);
+            return found.ToArray();
+        }
+    }
+}
+
+namespace PortSyncBackup {
+    [Flags]
+    public enum FileGroup { Settings=1, Progress=2, Feeds=4, Plugins=8, GeoIP=16 }
+
+    // Only explicit local reviews display relative names. No file names
+    // in persistent history, notifications or error messages.
+    public sealed class Problem : Exception {
+        public string Code;
+        public Problem(string code) : base(code) { Code = code; }
+    }
+
+    public sealed partial class CopyJob {
+        static readonly bool Windows = Path.DirectorySeparatorChar == '\\';
+        static readonly StringComparison Ignore = StringComparison.OrdinalIgnoreCase;
+        const int OpenExisting=3;
+        const uint ReadAttributes=0x80, InspectLink=0x02200000;
+        const uint RecallOrOffline=0x00400000 | 0x00040000 | (uint)FileAttributes.Offline;
+        const uint CloudMask=0xFFFF0FFF, CloudTag=0x9000001A;
+        const uint PictureExcluded=RecallOrOffline | (uint)(FileAttributes.Hidden|FileAttributes.System);
+        public static void Cleanup(string file) {
+            try { File.Delete(file); }
+            catch(Exception error) { PortSyncLocal.Diagnostics.Record(PortSyncLocal.Stage.Cleanup,error); }
+        }
+        const long MaxFile = 512L * 1024 * 1024;
+        readonly WaitHandle stop;
+        readonly Hashtable bus;
+        readonly List<Item> items = new List<Item>();
+        readonly Dictionary<string,string> previous = new Dictionary<string,string>();
+        readonly HashSet<string> keys = new HashSet<string>();
+        string target, config, data, database;
+        long total;
+        int visited;
+        public int Torrents, Resume, Changed;
+        public long Bytes { get { return total; } }
+        public int Count { get { return items.Count; } }
+        public bool Icon;
+        public string Manifest, Known, Pending, ReviewId;
+        public readonly List<string> Differences=new List<string>();
+        bool reconciling;
+        int copyMask;
+        public CopyJob(WaitHandle signal, Hashtable shared) { stop=signal; bus=shared; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct TagInfo { public uint Attributes, Tag; }
+        [StructLayout(LayoutKind.Sequential)]
+        struct FileInfoNative {
+            public uint Attributes, CreateLow, CreateHigh, AccessLow, AccessHigh,
+                WriteLow, WriteHigh, Serial, High, Low, Links, IndexHigh, IndexLow;
+        }
+        [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+        static extern SafeFileHandle CreateFileW(string file, uint access, int share,
+            IntPtr security, int creation, uint flags, IntPtr template);
+        [DllImport("kernel32.dll")]
+        static extern bool GetFileInformationByHandleEx(SafeFileHandle handle, int kind, out TagInfo tag, int size);
+        [DllImport("kernel32.dll")]
+        static extern bool GetFileInformationByHandle(SafeFileHandle handle, out FileInfoNative info);
+        [DllImport("kernel32.dll", CharSet=CharSet.Unicode, ExactSpelling=true, SetLastError=true)]
+        static extern uint GetFinalPathNameByHandleW(SafeFileHandle file, StringBuilder path, uint size, uint flags);
+
+        // Inspect the same object that will supply or receive bytes. Request the
+        // normalized DOS name, never FILE_NAME_OPENED (which can hide redirects).
+        static FileInfoNative Verify(SafeFileHandle file, string expected, bool directory, bool cloud) {
+            FileInfoNative info;
+            if (file.IsInvalid || !GetFileInformationByHandle(file,out info) ||
+                ((info.Attributes & (uint)FileAttributes.Directory)!=0)!=directory ||
+                (!directory && info.Links!=1)) throw new Problem("Unsafe");
+            if ((info.Attributes & (uint)FileAttributes.ReparsePoint)!=0) {
+                TagInfo tag;
+                if (!cloud || !GetFileInformationByHandleEx(file,9,out tag,8) ||
+                    (tag.Tag & CloudMask)!=CloudTag) throw new Problem("Unsafe");
+            }
+            var path=new StringBuilder(512);
+            uint n=GetFinalPathNameByHandleW(file,path,(uint)path.Capacity,0);
+            if (n==0 || n>=path.Capacity || !String.Equals(path.ToString(),@"\\?\"+Path.GetFullPath(expected),Ignore))
+                throw new Problem("Unsafe");
+            return info;
+        }
+
+        // Hold the parent without delete sharing during staging and publication.
+        // Refuse junctions, including an unexpected change since the tree walk.
+        public static SafeFileHandle PinFolder(string path,bool cloud) {
+            if (!Windows) return null;
+            var h=CreateFileW(path,ReadAttributes,3,IntPtr.Zero,OpenExisting,InspectLink,IntPtr.Zero);
+            try { Verify(h,path,true,cloud); return h; }
+            catch { h.Dispose(); throw; }
+        }
+
+        static FileStream OpenChecked(string path,bool create,bool cloud,bool picture) {
+            if (Windows && path!=null && path.Length>248) throw new Problem("LongPath");
+            var stream=create
+                ? new FileStream(path,FileMode.CreateNew,FileAccess.ReadWrite,FileShare.None)
+                : new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read,65536,FileOptions.SequentialScan);
+            try {
+                if (Windows) {
+                    var info=Verify(stream.SafeFileHandle,path,false,cloud);
+                    if (picture && (info.Attributes & PictureExcluded)!=0) throw new Problem("Unsafe");
+                }
+                return stream;
+            } catch { stream.Dispose(); throw; }
+        }
+
+        public static FileStream OpenPrivate(string path,bool create) {
+            path=Canonical(path);
+            CheckPrivateFile(path);
+            return OpenChecked(path,create,false,false);
+        }
+
+        public static FileStream OpenShared(string path) {
+            path=Canonical(path);
+            CheckPrivateFile(path);
+            var stream=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete);
+            try {
+                if (Windows) Verify(stream.SafeFileHandle,path,false,false);
+                return stream;
+            } catch { stream.Dispose(); throw; }
+        }
+
+        public static void WritePrivateAtomic(string path,byte[] data) {
+            path=Canonical(path);
+            CheckPrivateFile(path);
+            string parent=Path.GetDirectoryName(path);
+            using(PinFolder(parent,false)) {
+                string temp=Path.Combine(parent,Path.GetRandomFileName());
+                bool mine=false;
+                try {
+                    using(var output=OpenPrivate(temp,true)) {
+                        mine=true;
+                        output.Write(data,0,data.Length);
+                        output.Flush(true);
+                    }
+                    if(File.Exists(path)) {
+                        // A shared read handle cannot pin a name. Close it before
+                        // ReplaceFileW so the old file is not held delete-pending.
+                        using(OpenShared(path)) { }
+                        File.Replace(temp,path,null);
+                    } else File.Move(temp,path);
+                    mine=false;
+                } finally { if(mine) Cleanup(temp); }
+            }
+        }
+
+        public static byte[] ReadPrivate(string path,int limit) {
+            using (var input=OpenPrivate(path,false)) {
+                if (input.Length>limit) throw new Problem("Limit");
+                byte[] data=new byte[(int)input.Length];
+                int pos=0;
+                while (pos<data.Length) {
+                    int n=input.Read(data,pos,data.Length-pos);
+                    if (n==0) throw new EndOfStreamException();
+                    pos+=n;
+                }
+                return data;
+            }
+        }
+
+        internal static FileStream OpenPicture(string path) {
+            return OpenChecked(path,false,false,true);
+        }
+
+
+        [DllImport("kernel32.dll")] static extern ulong GetTickCount64();
+        [DllImport("kernel32.dll")] static extern bool QueryUnbiasedInterruptTime(out ulong ticks);
+        public static long SleepMillis() {
+            ulong awake;
+            if (!Windows || !QueryUnbiasedInterruptTime(out awake)) return 0;
+            return (long)GetTickCount64() - (long)(awake/10000);
+        }
+
+        // Cloud Files placeholders are reparse points, too. Permit only the
+        // Windows cloud tag family on the explicitly chosen destination.
+        static bool Cloud(string path) {
+            if (!Windows) return false;
+            using (SafeFileHandle h=CreateFileW(path,0,7,IntPtr.Zero,OpenExisting,InspectLink,IntPtr.Zero)) {
+                TagInfo t;
+                return !h.IsInvalid && GetFileInformationByHandleEx(h,9,out t,8)
+                    && (t.Tag & CloudMask)==CloudTag;
+            }
+        }
+        static bool Check(string path, bool cloud, bool directory, bool optional) {
+            if (Windows && path!=null && path.Length>248) throw new Problem("LongPath");
+            FileAttributes a;
+            try { a=File.GetAttributes(path); }
+            catch (FileNotFoundException) { if (optional) return false; throw; }
+            catch (DirectoryNotFoundException) { if (optional) return false; throw; }
+            if ((a & FileAttributes.ReparsePoint)!=0 && !(cloud && Cloud(path))) throw new Problem("Unsafe");
+            if (((a & FileAttributes.Directory)!=0)!=directory) throw new Problem("Unsafe");
+            return true;
+        }
+        static string Canonical(string path) {
+            if (Windows && path!=null && path.Length>248) throw new Problem("LongPath");
+            if (String.IsNullOrWhiteSpace(path) || !Path.IsPathRooted(path)) throw new Problem("Paths");
+            if (Windows) {
+                if (path.Length<4 || !((path[0]>='A' && path[0]<='Z') || (path[0]>='a' && path[0]<='z')) || path[1]!=':' || path[2]!='\\' || path.IndexOf(':',2)>=0 ||
+                    path.Contains("/") || new DriveInfo(path.Substring(0,3)).DriveType!=DriveType.Fixed)
+                    throw new Problem("Unsafe");
+                foreach (string piece in path.Substring(3).TrimEnd('\\').Split('\\')) SafeLeaf(piece);
+            }
+            foreach (char c in path)
+                if (Char.IsControl(c) || (c>=0x202A && c<=0x202E) || (c>=0x2066 && c<=0x2069))
+                    throw new Problem("Unsafe");
+            string full=Path.GetFullPath(path);
+            if (full.Length<=Path.GetPathRoot(full).Length) throw new Problem("Unsafe");
+            return full.TrimEnd(Path.DirectorySeparatorChar);
+        }
+        static bool Tree(string path, bool cloud, bool create) {
+            if (Windows && path!=null && path.Length>248) throw new Problem("LongPath");
+            var parts=new Stack<string>();
+            for (var d=new DirectoryInfo(path); d.Parent!=null; d=d.Parent) parts.Push(d.FullName);
+            while (parts.Count>0) {
+                string part=parts.Pop();
+                if (!Check(part,cloud,true,true)) {
+                    if (!create) return false;
+                    Directory.CreateDirectory(part);
+                    Check(part,cloud,true,false);
+                }
+            }
+            return true;
+        }
+        // Both folder dialogs must validate typed paths before any existence
+        // probe. An unchecked UNC path can trigger a Windows network login.
+        public static string PickerStart(string path, bool destination) {
+            try {
+                string full=Canonical(path);
+                return Tree(full,destination,false) ? full : "";
+            } catch (Exception) { return ""; }
+        }
+        public static long[] ReadPort(string path,long after,int maxAge) {
+            string full=Canonical(path);
+            if (!Tree(Path.GetDirectoryName(full),false,false)) throw new DirectoryNotFoundException();
+            Check(full,false,false,false);
+            long stamp=File.GetLastWriteTimeUtc(full).Ticks;
+            using (var input=OpenChecked(full,false,false,false)) {
+                if (Windows) {
+                    FileInfoNative info;
+                    if (!GetFileInformationByHandle(input.SafeFileHandle,out info) ||
+                        DateTime.FromFileTimeUtc(((long)info.WriteHigh<<32)|info.WriteLow).Ticks!=stamp) return null;
+                }
+                if (input.Length<4 || input.Length>7) throw new Problem("Format");
+                int value=0, digits=0, next;
+                while ((next=input.ReadByte())>=48 && next<=57) {
+                    if (++digits>5 || (value==0 && next==48)) throw new Problem("Format");
+                    value=value*10+next-48;
+                }
+                if (next==13) { next=input.ReadByte(); if (next!=10) throw new Problem("Format"); }
+                if ((next!=-1 && next!=10) || input.ReadByte()!=-1 || value<1024 || value>65535)
+                    throw new Problem("Format");
+                long now=DateTime.UtcNow.Ticks;
+                if (stamp!=File.GetLastWriteTimeUtc(full).Ticks || stamp<=after || stamp>now ||
+                    maxAge<15 || maxAge>3600 || now-stamp>=TimeSpan.FromSeconds(maxAge).Ticks) return null;
+                return new long[]{value,stamp+TimeSpan.FromSeconds(maxAge).Ticks};
+            }
+        }
+        public static string PrepareBuildRoot(string path) {
+            string root=Canonical(path);
+            Tree(root,false,true);
+            return root;
+        }
+        public static void CheckPrivateFile(string path) {
+            if (!Tree(Canonical(Path.GetDirectoryName(path)),false,false)) throw new Problem("Paths");
+            Check(path,false,false,true);
+        }
+        static bool Overlap(string a,string b) {
+            string x=a+Path.DirectorySeparatorChar, y=b+Path.DirectorySeparatorChar;
+            return x.StartsWith(y,Ignore) || y.StartsWith(x,Ignore);
+        }
+        public static string[] Validate(string roaming,string local,string folder,string privateRoot) {
+            string c=Canonical(roaming), d=Canonical(local), f=Canonical(folder);
+            string t=Path.Combine(f,"qBittorrent");
+            // Match the independence required by the restore path.
+            string state=Canonical(privateRoot);
+            if (Overlap(c,d) || Overlap(c,state) || Overlap(d,state) ||
+                Overlap(f,c) || Overlap(f,d) || Overlap(f,state)) throw new Problem("Unsafe");
+            if (String.Equals(Path.GetFileName(f),"qBittorrent",Ignore)) throw new Problem("Parent");
+            if (Overlap(t,c) || Overlap(t,d)) throw new Problem("Unsafe");
+            if (!Tree(c,false,false)) throw new Problem("Roaming");
+            if (!Tree(d,false,false)) throw new Problem("Local");
+            if (!Tree(f,true,false)) throw new Problem("Drive");
+            Tree(t,true,false);
+            if (!Check(Path.Combine(c,"qBittorrent.ini"),false,false,true)) throw new Problem("Paths");
+            return new string[]{c,d,f};
+        }
+        public static string DetectDrive(string home) {
+            string found="";
+            string root=Path.Combine(Canonical(home),"Proton Drive");
+            if (!Tree(root,true,false)) return "";
+            var dirs=new List<string>(); dirs.Add(root);
+            foreach (string child in Directory.EnumerateDirectories(root)) {
+                if (dirs.Count>64) return "";
+                dirs.Add(child);
+            }
+            foreach (string dir in dirs) {
+                string candidate=Path.Combine(dir,"My files");
+                if (Tree(candidate,true,false)) {
+                    if (found.Length>0) return "";
+                    found=candidate;
+                }
+            }
+            return found;
+        }
+
+        // Recovery is an overlay of one verified selection, never a mirror.
+        // The file list comes from the local DPAPI ledger, not from Drive.
+        bool recovery, rollingBack;
+        int group, selection;
+        string liveConfig, liveData, safety;
+        readonly List<Item> applied=new List<Item>();
+        public int ReplaceCount, CreateCount, Groups;
+        public string RecoveryId;
+        bool committed;
+        static void ClientClosed() {
+            var clients=System.Diagnostics.Process.GetProcessesByName("qbittorrent");
+            foreach (var p in clients) p.Dispose();
+            if (clients.Length!=0) throw new Problem("ClientOpen");
+        }
+        void CheckClosed() {
+            ClientClosed();
+            if ((selection&2)==0) return;
+            string db=Path.Combine(liveData,"torrents.db");
+            if (Tree(liveData,false,false)) {
+                bool exists=Check(db,false,false,true);
+                if (exists && database==null) throw new Problem("Storage");
+                foreach (string suffix in new string[]{"-wal","-shm","-journal"})
+                    if (Check(db+suffix,false,false,true)) throw new Problem("Database");
+            }
+            CheckDatabase();
+        }
+        static void SafeLeaf(string leaf) {
+            if (leaf.EndsWith(" ") || leaf.EndsWith(".") || leaf.Contains(":") ||
+                leaf.Contains("\\") || leaf.Contains("/") || leaf.Length==0 ||
+                System.Text.RegularExpressions.Regex.IsMatch(leaf,@"(?i)^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)|~[0-9]+(\.|$)"))
+                throw new Problem("Unsafe");
+            foreach (char c in leaf) if (Char.IsControl(c) || (c>=0x202A && c<=0x202E) ||
+                (c>=0x2066 && c<=0x2069)) throw new Problem("Unsafe");
+        }
+        static void ParseLedger(string prior,Dictionary<string,string> map) {
+            if (prior==null || prior.Length>12900000) throw new Problem("Profile");
+            foreach (string entry in prior.Split(new char[]{'\n'},StringSplitOptions.RemoveEmptyEntries)) {
+                if (entry.Length!=128 || map.ContainsKey(entry.Substring(0,64))) throw new Problem("Profile");
+                foreach (char c in entry) if (!(c>='0' && c<='9' || c>='A' && c<='F')) throw new Problem("Profile");
+                map.Add(entry.Substring(0,64),entry.Substring(64));
+            }
+        }
+        void LoadLedger(string prior) { ParseLedger(prior,previous); }
+        static string Ledger(Dictionary<string,string> map) {
+            var result=new StringBuilder();
+            foreach (var pair in map) result.Append(pair.Key).Append(pair.Value).Append('\n');
+            return result.ToString();
+        }
+        // The protected write-ahead record names only expected hashes. Resolve
+        // it from the destination, never from a possibly changed live profile.
+        public void Reconcile(string folder,int mask,string active,string known,string pending) {
+            reconciling=recovery=true;
+            selection=mask;
+            target=Path.Combine(Canonical(folder),"qBittorrent");
+            if (!Tree(target,true,false)) {
+                if (active.Length!=0 || known.Length!=0) throw new Problem("Drive");
+                Manifest=Known="";
+                return;
+            }
+            config=Path.Combine(target,Relative(false)); data=Path.Combine(target,Relative(true));
+            LoadLedger(pending);
+            var current=new Dictionary<string,string>();
+            var other=new Dictionary<string,string>();
+            ParseLedger(active,current);
+            ParseLedger(known,other);
+            Scan(mask);
+            foreach (var f in items) {
+                if (Digest(f.Source,true,null)!=f.Digest) continue;
+                if (current.ContainsKey(f.Key)) current[f.Key]=f.Digest;
+                else other[f.Key]=f.Digest;
+            }
+            Manifest=Ledger(current);
+            Known=Ledger(other);
+            Array.Clear(buffer,0,buffer.Length);
+        }
+        public void Preview(string roaming,string local,string folder,string privateRoot,
+                int mask,int selected,string ledger) {
+            if (recovery || items.Count!=0 || selected<1 || mask<1 || mask>31 || (selected&mask)!=selected)
+                throw new Problem("Selection");
+            recovery=true; selection=selected;
+            ClientClosed();
+            LoadLedger(ledger);
+            if (previous.Count==0) throw new Problem("NoRecord");
+            liveConfig=Canonical(roaming); liveData=Canonical(local);
+            string drive=Canonical(folder), root=Canonical(privateRoot);
+            if (Overlap(liveConfig,liveData) || Overlap(drive,root) || Overlap(drive,liveConfig) ||
+                Overlap(drive,liveData) || Overlap(root,liveConfig) || Overlap(root,liveData)) throw new Problem("Unsafe");
+            Tree(liveData,false,false); Tree(liveConfig,false,false);
+            if (!Tree(root,false,false)) throw new Problem("Paths");
+            target=Path.Combine(drive,"qBittorrent");
+            config=Path.Combine(target,Relative(false)); data=Path.Combine(target,Relative(true));
+            if (!Tree(target,true,false)) throw new Problem("Drive");
+            Tree(config,true,false); Tree(data,true,false);
+            bus["Progress"]="Reading the protected file list";
+            Scan(mask);
+            if (keys.Count!=previous.Count) throw new Problem("Missing");
+            if (Count==0 || Groups!=selection) throw new Problem("NoFiles");
+            int i=0;
+            foreach (var f in items) {
+                Progress("Checking recovery",i++);
+                if (Digest(f.Source,true,null)!=f.Digest) throw new Problem("Damaged");
+                f.Before=LiveDigest(f.Dest);
+                if (f.Before==null) { CreateCount++; Differences.Add("Add   "+f.RelativePath); }
+                else if (f.Before!=f.Digest) { ReplaceCount++; Differences.Add("Replace   "+f.RelativePath); }
+            }
+            CheckClosed();
+            RecoveryId=DateTime.UtcNow.ToString("yyyyMMdd-HHmmss",System.Globalization.CultureInfo.InvariantCulture)
+                +"-"+Guid.NewGuid().ToString("N").Substring(0,8);
+            safety=Path.Combine(root,"Recovery",RecoveryId);
+        }
+        string LiveDigest(string path) {
+            if (!Tree(Path.GetDirectoryName(path),false,false) || !Check(path,false,false,true)) return null;
+            return Digest(path,false,null);
+        }
+        void Prepare(Item f) {
+            if (Digest(f.Source,true,null)!=f.Digest || LiveDigest(f.Dest)!=f.Before)
+                throw new Problem("Review");
+            if (f.Before==null || f.Before==f.Digest) return;
+            f.Back=Path.Combine(safety,f.RelativePath);
+            Tree(Path.GetDirectoryName(f.Back),false,true);
+            using (var output=OpenChecked(f.Back,true,false,false)) {
+                if (Digest(f.Dest,false,output)!=f.Before) throw new Problem("Review");
+                output.Flush(true);
+            }
+            if (LiveDigest(f.Back)!=f.Before) throw new Problem("Verify");
+        }
+        void Publish(Item f,bool undo) {
+            string parent=Path.GetDirectoryName(f.Dest);
+            Tree(parent,false,true);
+            using (PinFolder(parent,false)) {
+                string tmp=Path.Combine(parent,".portsync-"+Guid.NewGuid().ToString("N")+".tmp");
+                string expected=undo ? f.Before : f.Digest;
+                string original=undo ? f.Digest : f.Before;
+                bool mine=false;
+                try {
+                    using (var output=OpenChecked(tmp,true,false,false)) {
+                        mine=true;
+                        if (Digest(undo?f.Back:f.Source,!undo,output)!=expected) throw new Problem("Review");
+                        output.Flush(true);
+                    }
+                    if (LiveDigest(tmp)!=expected || LiveDigest(f.Dest)!=original) throw new Problem("Review");
+                    Cancel();
+                    ClientClosed();
+                    if (original==null) File.Move(tmp,f.Dest);
+                    else File.Replace(tmp,f.Dest,null);
+                    mine=false;
+                    if (!undo) applied.Add(f);
+                    if (LiveDigest(f.Dest)!=expected) throw new Problem("Verify");
+                } finally { if (mine && File.Exists(tmp)) Cleanup(tmp); }
+            }
+        }
+        bool Rollback() {
+            rollingBack=true;
+            bool ok=true;
+            for (int i=applied.Count-1;i>=0;i--) {
+                Item f=applied[i];
+                try {
+                    ClientClosed();
+                    if (LiveDigest(f.Dest)!=f.Digest) { ok=false; continue; }
+                    if (f.Before==null) {
+                        using (PinFolder(Path.GetDirectoryName(f.Dest),false)) {
+                            if (LiveDigest(f.Dest)!=f.Digest) { ok=false; continue; }
+                            File.Delete(f.Dest);
+                        }
+                    }
+                    else Publish(f,true);
+                } catch (Exception) { ok=false; }
+            }
+            return ok;
+        }
+        public void Restore() {
+            if (committed || safety==null || !recovery || Count==0) throw new Problem("Review");
+            committed=true;
+            try {
+                CheckClosed();
+                if (Tree(safety,false,false)) throw new Problem("Unsafe");
+                int i=0;
+                foreach (var f in items) { Progress("Securing originals",i++); Prepare(f); }
+                CheckClosed();
+                i=0;
+                foreach (var f in items) {
+                    Cancel();
+                    Progress("Restoring",i++);
+                    if (f.Before!=f.Digest) {
+                        if (f.Before!=null && LiveDigest(f.Back)!=f.Before) throw new Problem("Verify");
+                        Publish(f,false);
+                        Changed++;
+                    }
+                }
+                i=0;
+                foreach (var f in items) {
+                    Progress("Checking restored files",i++);
+                    if (LiveDigest(f.Dest)!=f.Digest) throw new Problem("Verify");
+                }
+                CheckClosed();
+            } catch (Exception) {
+                if (applied.Count!=0) throw new Problem(Rollback() ? "Reverted" : "Partial");
+                throw;
+            } finally { Array.Clear(buffer,0,buffer.Length); }
+        }
+
+        class Item {
+            public string Source, Dest, Key, Digest, Before, Back, RelativePath;
+            public long Size, Stamp;
+        }
+        void Cancel() {
+            object cancel=bus["Cancel"];
+            if (!rollingBack && (stop.WaitOne(0) || Object.Equals(cancel,true)
+                || (cancel!=null && Object.ReferenceEquals(cancel,bus["Snapshot"])))) throw new Problem("Cancelled");
+        }
+        static string Hex(byte[] hash) { return BitConverter.ToString(hash).Replace("-",""); }
+        static string Key(string relative) {
+            using (var h=SHA256.Create()) return Hex(h.ComputeHash(Encoding.UTF8.GetBytes(relative.ToUpperInvariant())));
+        }
+        void Add(string source,string relative) {
+            Cancel();
+            string key=Key(relative);
+            if (recovery && !previous.ContainsKey(key)) return;
+            if (!keys.Add(key)) throw new Problem("Unsafe");
+            if (recovery && (selection&group)==0) return;
+            Check(source,recovery,false,false);
+            var file=new FileInfo(source);
+            if (file.Length>MaxFile || items.Count>=100000 || (total+=file.Length)>16L*1024*1024*1024)
+                throw new Problem("Limit");
+            if (file.Length==0 && (file.Name.Equals("qBittorrent.ini",Ignore) ||
+                file.Extension.Equals(".fastresume",Ignore) || file.Extension.Equals(".torrent",Ignore)
+                || file.Name.Equals("torrents.db",Ignore))) throw new Problem("Empty");
+            string dest=Path.Combine(target,relative);
+            if (!recovery) Groups|=group;
+            if (recovery && !reconciling) {
+                bool isLocal=source.StartsWith(data+Path.DirectorySeparatorChar,Ignore);
+                string part=source.Substring((isLocal ? data : config).Length+1);
+                dest=Canonical(Path.Combine(isLocal?liveData:liveConfig,part));
+                Groups|=group;
+            }
+            items.Add(new Item { Source=source, Dest=dest, Key=key, RelativePath=relative,
+                Digest=recovery ? previous[key] : null,
+                Size=file.Length, Stamp=file.LastWriteTimeUtc.Ticks });
+        }
+        static string Relative(bool local) {
+            return Path.Combine("AppData",local?"Local":"Roaming","qBittorrent");
+        }
+        void Files(bool local,string sub,string[] extensions,int depth) {
+            string dir=Path.Combine(local?data:config,sub);
+            if (!Tree(dir,recovery,false)) return;
+            foreach (string name in Directory.EnumerateFileSystemEntries(dir)) {
+                Cancel();
+                if (++visited>120000) throw new Problem("Limit");
+                var a=File.GetAttributes(name);
+                if ((a & FileAttributes.ReparsePoint)!=0 && !(recovery && Cloud(name))) throw new Problem("Unsafe");
+                string leaf=Path.GetFileName(name);
+                SafeLeaf(leaf);
+                if ((a & FileAttributes.Directory)!=0) {
+                    if (depth>0 && !leaf.Equals("__pycache__",Ignore))
+                        Files(local,Path.Combine(sub,leaf),extensions,depth-1);
+                    continue;
+                }
+                string ext=Path.GetExtension(name);
+                foreach (string allowed in extensions) {
+                    if (!allowed.Equals(ext,Ignore)) continue;
+                    if (ext.Equals(".torrent",Ignore)) Torrents++;
+                    if (ext.Equals(".fastresume",Ignore)) Resume++;
+                    Add(name,Path.Combine(Relative(local),sub,leaf));
+                    break;
+                }
+            }
+        }
+        void CheckDatabase() {
+            if (database==null) return;
+            foreach (string suffix in new string[]{"-wal","-shm","-journal"})
+                if (Check(database+suffix,false,false,true)) throw new Problem("Database");
+            var clients=System.Diagnostics.Process.GetProcessesByName("qbittorrent");
+            foreach (var process in clients) process.Dispose();
+            if (clients.Length!=0) throw new Problem("Database");
+        }
+        void Scan(int mask) {
+            group=1;
+            if ((mask & (int)FileGroup.Settings)!=0) {
+                foreach (string leaf in new string[]{"qBittorrent.ini","qBittorrent-data.ini","categories.json",
+                    "tags.json","watched_folders.json","watched_folders.ini","qBittorrent.conf"}) {
+                    string path=Path.Combine(config,leaf);
+                    if (Check(path,recovery,false,true)) Add(path,Path.Combine(Relative(false),leaf));
+                }
+            }
+            group=2;
+            if ((mask & (int)FileGroup.Progress)!=0) {
+                Files(true,"BT_backup",new string[]{".torrent",".fastresume"},0);
+                string db=Path.Combine(data,"torrents.db");
+                if (onlinePath!=null && !recovery) {
+                    Check(db,false,false,false);
+                    Add(onlinePath,Path.Combine(Relative(true),"torrents.db"));
+                } else if (Check(db,recovery,false,true)) {
+                    if (!reconciling && (!recovery || ((selection&2)!=0 && previous.ContainsKey(Key(Path.Combine(Relative(true),"torrents.db")))))) {
+                        database=db;
+                        CheckDatabase();
+                    }
+                    Add(db,Path.Combine(Relative(true),"torrents.db"));
+                }
+                // A new profile may have no torrents. The count-drop guard below
+                // still protects a populated profile that unexpectedly becomes empty.
+            }
+            group=4;
+            if ((mask & (int)FileGroup.Feeds)!=0) {
+                Files(false,"rss",new string[]{".json",".ini",".xml"},4);
+                Files(true,"rss",new string[]{".json",".ini",".xml"},4);
+            }
+            group=8;
+            if ((mask & (int)FileGroup.Plugins)!=0) Files(true,"nova3",new string[]{".py",".json",".ini"},4);
+            group=16;
+            if ((mask & (int)FileGroup.GeoIP)!=0) Files(true,"GeoDB",new string[]{".mmdb"},0);
+            if (!recovery && items.Count==0) throw new Problem("Empty");
+        }
+        // All reads are bounded. FileShare.Read rejects an app still writing.
+        string Digest(string path, bool destination, Stream output) {
+            Cancel();
+            if (!Tree(Path.GetDirectoryName(path),destination,false)) {
+                if (destination) return null;
+                throw new Problem("Paths");
+            }
+            if (!Check(path,destination,false,destination)) return null;
+            using (var input=OpenChecked(path,false,destination,false))
+            using (var hash=SHA256.Create()) {
+                if (input.Length>MaxFile) throw new Problem("Limit");
+                int n;
+                while ((n=input.Read(buffer,0,buffer.Length))!=0) {
+                    Cancel();
+                    hash.TransformBlock(buffer,0,n,null,0);
+                    if (output!=null) output.Write(buffer,0,n);
+                }
+                hash.TransformFinalBlock(buffer,0,0);
+                return Hex(hash.Hash);
+            }
+        }
+        readonly byte[] buffer=new byte[65536];
+        void Write(Item f) {
+            string parent=Path.GetDirectoryName(f.Dest);
+            Tree(parent,true,true);
+            using (PinFolder(parent,true)) {
+                string tmp=Path.Combine(parent,".portsync-"+Guid.NewGuid().ToString("N")+".tmp");
+                using (var output=OpenChecked(tmp,true,true,false)) {
+                    try {
+                        if (Digest(f.Source,false,output)!=f.Digest) throw new Problem("Changing");
+                        output.Flush(true);
+                    } catch { output.Dispose(); Cleanup(tmp); throw; }
+                }
+                try {
+                    if (Digest(tmp,true,null)!=f.Digest) throw new Problem("Verify");
+                    if (Digest(f.Dest,true,null)!=f.Before) throw new Problem("Conflict");
+                    Cancel();
+                    // Publish each complete file at a stable path. Never delete and
+                    // recreate a destination as a fallback on unsupported providers.
+                    if (f.Before==null) File.Move(tmp,f.Dest);
+                    else File.Replace(tmp,f.Dest,null);
+                    Changed++;
+                } finally { if (File.Exists(tmp)) Cleanup(tmp); }
+                if (Digest(f.Dest,true,null)!=f.Digest) throw new Problem("Verify");
+            }
+        }
+        bool SetIcon() {
+            // Use the icon embedded in the installed client. Never execute it,
+            // link to a network icon, or overwrite an existing customization.
+            if (!Windows) return false;
+            string exe=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),"qBittorrent","qbittorrent.exe");
+            if (!File.Exists(exe)) return false;
+            Tree(target,true,true);
+            using (PinFolder(target,true)) {
+                string ini=Path.Combine(target,"desktop.ini");
+                const string spec="[.ShellClassInfo]\r\nIconResource=%ProgramFiles%\\qBittorrent\\qbittorrent.exe,0\r\n";
+                if (Check(ini,true,false,true)) {
+                    using (var file=OpenChecked(ini,false,true,false))
+                    using (var reader=new StreamReader(file))
+                        if (file.Length>1024 || reader.ReadToEnd()!=spec) return false;
+                } else {
+                    using (var file=OpenChecked(ini,true,true,false))
+                    using (var writer=new StreamWriter(file,Encoding.Unicode)) writer.Write(spec);
+                    File.SetAttributes(ini,FileAttributes.Hidden|FileAttributes.System);
+                }
+                if ((File.GetAttributes(target)&FileAttributes.ReadOnly)==0)
+                    File.SetAttributes(target,File.GetAttributes(target)|FileAttributes.ReadOnly);
+                return true;
+            }
+        }
+        void Progress(string phase,int index) {
+            if (index%16==0 || index==items.Count) bus["Progress"]=phase+"  /  "+index+" of "+items.Count;
+        }
+        public void PlanCopy(string roaming,string local,string folder,string privateRoot,int mask,
+                string prior,string known,int torrentCount,int resumeCount,bool repair,string approval) {
+            string[] paths=Validate(roaming,local,folder,privateRoot);
+            config=paths[0]; data=paths[1]; target=Path.Combine(paths[2],"qBittorrent");
+            if (mask<1 || mask>31) throw new Problem("Empty");
+            copyMask=mask;
+            LoadLedger(prior);
+            LoadLedger(known);
+            bus["Progress"]="Checking source health";
+            Scan(mask);
+            bool drop=(mask & (int)FileGroup.Progress)!=0 && (Torrents*4<torrentCount*3 || Resume*4<resumeCount*3);
+            bool conflict=false;
+            if (drop) Differences.Add("Torrents "+torrentCount+" to "+Torrents+"   /   Resume files "+resumeCount+" to "+Resume);
+            int i=0;
+            var pending=new StringBuilder();
+            foreach (var f in items) {
+                Progress("Comparing",i++);
+                f.Digest=Digest(f.Source,false,null);
+                f.Before=Digest(f.Dest,true,null);
+                string old;
+                previous.TryGetValue(f.Key,out old);
+                previous.Remove(f.Key);
+                if (f.Before==f.Digest) continue;
+                bool unexpected=f.Before!=null && old!=f.Before;
+                conflict|=unexpected;
+                pending.Append(f.Key).Append(f.Digest).Append('\n');
+                Differences.Add((unexpected?"Conflict   ":f.Before==null?"Add   ":"Update   ")+f.RelativePath);
+            }
+            CheckDatabase();
+            // Excluded keys are for conflict detection only. They must never
+            // reappear in recovery unless selected and verified in a full run.
+            if (previous.Count+items.Count>100000) throw new Problem("Limit");
+            Known=Ledger(previous);
+            Pending=pending.ToString();
+            if (conflict || drop || repair) {
+                var identity=new List<string>();
+                foreach (var f in items) identity.Add(f.Key+f.Digest+(f.Before??"-"));
+                identity.Sort(StringComparer.Ordinal);
+                using (var hash=SHA256.Create())
+                    ReviewId=Hex(hash.ComputeHash(Encoding.ASCII.GetBytes(String.Join("\n",identity.ToArray()))));
+                if (!repair || ReviewId!=approval)
+                    throw new Problem(conflict?"Conflict":drop?"Drop":"Review");
+            }
+        }
+        public void CommitCopy() {
+            if (Pending==null || committed) throw new Problem("Review");
+            committed=true;
+            int mask=copyMask;
+            int i=0;
+            var next=new StringBuilder();
+            foreach (var f in items) {
+                Cancel();
+                Progress("Verifying",i++);
+                if (f.Digest!=f.Before) Write(f);
+                next.Append(f.Key).Append(f.Digest).Append('\n');
+            }
+            foreach (var f in items) {
+                Cancel();
+                var info=new FileInfo(f.Source);
+                if (!info.Exists || info.Length!=f.Size || info.LastWriteTimeUtc.Ticks!=f.Stamp) throw new Problem("Changing");
+            }
+            // A new or removed torrent during a long pass invalidates the result.
+            var end=new CopyJob(stop,bus);
+            end.config=config; end.data=data; end.target=target;
+            end.onlinePath=onlinePath;
+            end.Scan(mask);
+            if (!keys.SetEquals(end.keys)) throw new Problem("Changing");
+            CheckDatabase();
+            Progress("Verified",i);
+            Manifest=next.ToString();
+            try { Icon=SetIcon(); } catch (Exception) { Icon=false; }
+            Array.Clear(buffer,0,buffer.Length);
+        }
+    }
+}
+
 namespace PortSyncDesktop {
+    public static class Pictures {
+        // Restrict discovery to one explicitly selected folder. Never use a
+        // shell preview, URL, file association, embedded thumbnail or SVG.
+        public static bool Local(string path,bool file) {
+            if (String.IsNullOrEmpty(path) || path.Length>248 || !Regex.IsMatch(path,@"\A[A-Za-z]:\\") ||
+                path.IndexOfAny(new char[]{'\0','/','\r','\n','*','?','|','<' ,'>','"'})>=0 ||
+                path.IndexOf(':',2)>=0 || path.Length<=3) return false;
+            try {
+                if (Path.GetFullPath(path)!=path || new DriveInfo(path.Substring(0,3)).DriveType!=DriveType.Fixed) return false;
+                string parent=path.Substring(0,3);
+                foreach(string part in path.Substring(3).Split('\\')) {
+                    if (part.Length==0 || part.EndsWith(".") || part.EndsWith(" ") ||
+                        Regex.IsMatch(part,@"(?i)\A(?:CON|PRN|AUX|NUL|COM\d|LPT\d)(?:\.|\z)")) return false;
+                    parent=Path.Combine(parent,part);
+                    var attr=File.GetAttributes(parent);
+                    if ((attr & (FileAttributes.ReparsePoint|FileAttributes.Offline|FileAttributes.System|
+                        FileAttributes.Hidden|(FileAttributes)0x440000))!=0) return false;
+                    if (((attr&FileAttributes.Directory)!=0)==(file && parent==path)) return false;
+                }
+                return true;
+            } catch { return false; }
+        }
+        static bool Picture(string path) { return Regex.IsMatch(path,@"(?i)\.(png|jpe?g)\z"); }
+        public static string[] List(string folder) {
+            if (!Local(folder,false)) throw new IOException();
+            List<string> files=new List<string>();
+            int seen=0;
+            foreach(string path in Directory.EnumerateFiles(folder)) {
+                if (++seen>256) break;
+                if (Picture(path) && Local(path,true)) files.Add(path);
+            }
+            files.Sort(StringComparer.OrdinalIgnoreCase);
+            return files.ToArray();
+        }
+        static int Word(byte[] b,int i) { return b[i]*256+b[i+1]; }
+        public static int[] Bounds(byte[] b) {
+            if (b==null || b.Length<32 || b.Length>8388608) throw new InvalidDataException();
+            int w=0,h=0;
+            if (BitConverter.ToString(b,0,16)=="89-50-4E-47-0D-0A-1A-0A-00-00-00-0D-49-48-44-52" &&
+                Word(b,16)==0 && Word(b,20)==0 && (b[24]<=8 || (b[24]==16 && (b[25]==0 || b[25]==2 || b[25]==4 || b[25]==6)))) {
+                w=Word(b,18); h=Word(b,22);
+            } else if (Word(b,0)==0xffd8) {
+                for(int i=2; i+9<b.Length && i<262144;) {
+                    if (b[i++]!=255) break;
+                    int tag=b[i++];
+                    if (tag==255) { i--; continue; }
+                    int len=Word(b,i);
+                    if (len<2 || i+len>b.Length || tag==0xda || tag==0xd9) break;
+                    if (tag==192 || tag==194) {
+                        if (len<8 || b[i+2]!=8) break;
+                        h=Word(b,i+3); w=Word(b,i+5); break;
+                    }
+                    i+=len;
+                }
+            }
+            if (w<1 || h<1 || w>8192 || h>8192 || (long)w*h>20000000) throw new InvalidDataException();
+            return new int[]{w,h};
+        }
+        public static byte[] Read(string path) {
+            if (!Local(path,true) || !Picture(path)) throw new IOException();
+            using(var input=PortSyncBackup.CopyJob.OpenPicture(path)) {
+                if(input.Length<32 || input.Length>8388608) throw new InvalidDataException();
+                byte[] data=new byte[(int)input.Length];
+                int pos=0;
+                while(pos<data.Length) {
+                    int count=input.Read(data,pos,data.Length-pos);
+                    if(count<1) throw new EndOfStreamException();
+                    pos+=count;
+                }
+                Bounds(data);
+                return data;
+            }
+        }
+    }
+}
+
+// Encrypted, self-contained profile snapshots. No external archiver, executable
+// metadata, command arguments or temporary plaintext on the synced drive.
+namespace PortSyncBackup {
+    public sealed partial class CopyJob {
+        const long ArchiveLimit=17L*1024*1024*1024;
+        static readonly byte[] Magic=Encoding.ASCII.GetBytes("QBK14001");
+        static readonly Encoding Utf=new UTF8Encoding(false,true);
+        public string Fingerprint, ArchiveHash;
+        public long ArchiveBytes;
+        readonly List<string> scratchFiles=new List<string>();
+        string stage;
+        static byte[] ReadExact(Stream s,int count) {
+            byte[] b=new byte[count]; int n=0;
+            while (n<count) {
+                int k=s.Read(b,n,count-n);
+                if (k==0) throw new Problem("Damaged");
+                n+=k;
+            }
+            return b;
+        }
+        static bool Same(byte[] x,byte[] y) {
+            if (x.Length!=y.Length) return false;
+            int d=0;
+            for(int i=0;i<x.Length;i++) d|=x[i]^y[i];
+            return d==0;
+        }
+        static readonly byte[] CurrentMagic=Encoding.ASCII.GetBytes("QBK14002");
+        const int CurrentHeader=73, TagLength=32;
+        const byte LegacyEncoding=1, Utf8Encoding=2;
+
+        static void Clear(Array data) { if(data!=null) Array.Clear(data,0,data.Length); }
+
+        static byte[] Derive(System.Security.SecureString secret,byte[] salt,byte encoding,bool creating) {
+            if(secret==null || secret.Length<12 || secret.Length>256) throw new Problem("Password");
+            char[] chars=new char[secret.Length];
+            byte[] bytes=null;
+            IntPtr ptr=Marshal.SecureStringToGlobalAllocUnicode(secret);
+            try {
+                Marshal.Copy(ptr,chars,0,chars.Length);
+                if(encoding==LegacyEncoding) {
+                    // Preserve the original UTF-16 code units, including legacy edge cases.
+                    bytes=new byte[chars.Length*2];
+                    Marshal.Copy(ptr,bytes,0,bytes.Length);
+                } else {
+                    if(encoding!=Utf8Encoding) throw new Problem("Damaged");
+                    int scalars=0;
+                    bool varied=false;
+                    int first=-1;
+                    for(int i=0;i<chars.Length;i++) {
+                        int scalar=chars[i];
+                        if(Char.IsHighSurrogate(chars[i])) {
+                            if(i+1>=chars.Length || !Char.IsLowSurrogate(chars[i+1])) throw new Problem("Password");
+                            scalar=Char.ConvertToUtf32(chars[i],chars[i+1]);
+                            i++;
+                        } else if(Char.IsLowSurrogate(chars[i])) throw new Problem("Password");
+                        if(first<0) first=scalar;
+                        if(first!=scalar) varied=true;
+                        scalars++;
+                    }
+                    if(creating && (scalars<12 || !varied)) throw new Problem("Password");
+                    bytes=Utf.GetBytes(chars);
+                }
+                var method=typeof(Rfc2898DeriveBytes).GetMethod("Pbkdf2", new Type[]{
+                    typeof(byte[]),typeof(byte[]),typeof(int),typeof(HashAlgorithmName),typeof(int)});
+                if(method!=null) return (byte[])method.Invoke(null,new object[]{bytes,salt,600000,HashAlgorithmName.SHA256,32});
+                // Windows PowerShell uses Framework 4.8, which lacks the static method.
+                using(var kdf=(Rfc2898DeriveBytes)Activator.CreateInstance(typeof(Rfc2898DeriveBytes),bytes,salt,600000,HashAlgorithmName.SHA256))
+                    return kdf.GetBytes(32);
+            } finally {
+                Marshal.ZeroFreeGlobalAllocUnicode(ptr);
+                Clear(bytes);
+                Clear(chars);
+            }
+        }
+
+        // Only pass this short-lived buffer to DPAPI. Never serialize it into JSON.
+        public static byte[] CreateKey(System.Security.SecureString secret,System.Security.SecureString confirm) {
+            byte[] salt=new byte[16], a=null, b=null;
+            using(var rng=RandomNumberGenerator.Create()) rng.GetBytes(salt);
+            try {
+                a=Derive(secret,salt,Utf8Encoding,true);
+                b=Derive(confirm,salt,Utf8Encoding,true);
+                if(!Same(a,b)) throw new Problem("Password");
+                byte[] key=new byte[49];
+                key[0]=Utf8Encoding;
+                salt.CopyTo(key,1);
+                a.CopyTo(key,17);
+                return key;
+            } finally { Clear(a); Clear(b); }
+        }
+        public static byte[] UpgradeKey(string old) {
+            string[] pieces=old.Split('.');
+            if(pieces.Length!=2) throw new Problem("Profile");
+            byte[] salt=Convert.FromBase64String(pieces[0]);
+            byte[] master=Convert.FromBase64String(pieces[1]);
+            try {
+                if(salt.Length!=16 || master.Length!=32) throw new Problem("Profile");
+                byte[] key=new byte[49];
+                key[0]=LegacyEncoding;
+                salt.CopyTo(key,1);
+                master.CopyTo(key,17);
+                return key;
+            } finally { Clear(master); }
+        }
+        static byte[] Unpack(byte[] key,byte[] salt,byte encoding) {
+            if(key==null || key.Length!=49 || key[0]!=encoding) throw new Problem("Unlock");
+            for(int i=0;i<16;i++) if(salt[i]!=key[i+1]) throw new Problem("Unlock");
+            byte[] master=new byte[32];
+            Buffer.BlockCopy(key,17,master,0,32);
+            return master;
+        }
+        // RFC 5869 SHA-256 extract, then a single expand block per purpose.
+        static byte[] Extract(byte[] master,byte[] nonce) {
+            try { using(var mac=new HMACSHA256(nonce)) return mac.ComputeHash(master); }
+            finally { Clear(master); }
+        }
+        static byte[] Subkey(byte[] master,string purpose,bool legacy) {
+            string label=legacy?"QBK14001 "+purpose:"QBK14002 "+purpose+"\u0001";
+            using(var mac=new HMACSHA256(master)) return mac.ComputeHash(Encoding.ASCII.GetBytes(label));
+        }
+        static Aes Cipher(byte[] master,byte[] iv,bool legacy) {
+            Aes aes=Aes.Create();
+            byte[] key=Subkey(master,"encryption",legacy);
+            try {
+                aes.Mode=CipherMode.CBC;
+                aes.Padding=PaddingMode.PKCS7;
+                aes.Key=key;
+                aes.IV=iv;
+                return aes;
+            } catch { aes.Dispose(); throw; }
+            finally { Clear(key); }
+        }
+        byte[] HashRange(Stream s,long left,HashAlgorithm alg) {
+            s.Position=0;
+            while(left>0) {
+                Cancel();
+                int n=s.Read(buffer,0,(int)Math.Min(buffer.Length,left));
+                if(n<1) throw new Problem("Damaged");
+                alg.TransformBlock(buffer,0,n,null,0); left-=n;
+            }
+            alg.TransformFinalBlock(buffer,0,0);
+            return alg.Hash;
+        }
+        byte[] Tag(Stream s,long length,byte[] master,bool legacy) {
+            byte[] key=Subkey(master,"authentication",legacy);
+            try {
+                using(var mac=new HMACSHA256(key)) return HashRange(s,length,mac);
+            } finally { Clear(key); }
+        }
+        static string Versions(string folder) {
+            return Path.Combine(Canonical(folder),"qBittorrent","Versions");
+        }
+        internal static bool ValidArchiveName(string id) {
+            return id!=null && Regex.IsMatch(id,@"\A[0-9]{8}-[0-9]{6}-[0-9a-f]{32}\.qbk\z");
+        }
+        public static string VersionPath(string folder,string id) {
+            if(!ValidArchiveName(id)) throw new Problem("Profile");
+            return Path.Combine(Versions(folder),id);
+        }
+        [DllImport("kernel32.dll", SetLastError=true)]
+        static extern bool SetFileInformationByHandle(SafeFileHandle handle,int kind,ref byte info,uint size);
+
+        void VerifyDigest(Stream input,string digest) {
+            using(var hash=SHA256.Create()) {
+                if(input.Length>ArchiveLimit || Hex(HashRange(input,input.Length,hash))!=digest)
+                    throw new Problem("Damaged");
+            }
+        }
+        public void VerifyVersion(string folder,string id,string digest,bool prune) {
+            string path=VersionPath(folder,id);
+            if (!Tree(Versions(folder),true,false)) throw new Problem("Missing");
+            using(PinFolder(Versions(folder),true)) {
+                if(!Check(path,true,false,prune)) return;
+                if(prune && Windows) {
+                    // Mark exactly the verified object for deletion while holding it
+                    // against writes and renames. Never reopen by name on Windows.
+                    const uint ReadAndDelete=0x80010000;
+                    const uint SequentialScan=0x08000000;
+                    // Inspect metadata without recalling an online-only archive.
+                    using(var metadata=CreateFileW(path,ReadAttributes,7,IntPtr.Zero,OpenExisting,InspectLink,IntPtr.Zero)) {
+                        if((Verify(metadata,path,false,true).Attributes & RecallOrOffline)!=0)
+                            throw new Problem("Offline");
+                    }
+                    using(var h=CreateFileW(path,ReadAndDelete,1,IntPtr.Zero,OpenExisting,SequentialScan,IntPtr.Zero)) {
+                        Verify(h,path,false,true);
+                        using(var input=new FileStream(h,FileAccess.Read,65536)) {
+                            VerifyDigest(input,digest);
+                            Cancel();
+                            const int FileDispositionInfo=4;
+                            byte remove=1;
+                            if(!SetFileInformationByHandle(h,FileDispositionInfo,ref remove,1)) throw new Problem("Prune");
+                        }
+                    }
+                    return;
+                }
+                using(var input=OpenChecked(path,false,true,false)) VerifyDigest(input,digest);
+                // Portable test harness. The application requires Windows.
+                if(prune) { Cancel(); File.Delete(path); }
+            }
+        }
+        public void PlanVersion(string roaming,string local,string folder,string root,int mask,string prior,
+                int torrents,int resume,bool repair,string approval) {
+            string[] paths=Validate(roaming,local,folder,root);
+            config=paths[0]; data=paths[1]; target=Versions(folder);
+            if(mask<1 || mask>31) throw new Problem("Selection");
+            Scan(mask);
+            LoadLedger(prior);
+            var entries=new List<string>();
+            int index=0;
+            foreach(var f in items) {
+                Progress("Checking changes",index++);
+                f.Digest=Digest(f.Source,false,null);
+                entries.Add(f.Key+f.Digest);
+                string old;
+                if(!previous.TryGetValue(f.Key,out old) || old!=f.Digest) {
+                    Differences.Add((old==null?"Add   ":"Update   ")+f.RelativePath);
+                    Changed++;
+                }
+                previous.Remove(f.Key);
+            }
+            entries.Sort(StringComparer.Ordinal);
+            Manifest=String.Join("\n",entries.ToArray())+"\n";
+            using(var hash=SHA256.Create()) Fingerprint=Hex(hash.ComputeHash(Encoding.ASCII.GetBytes(Manifest)));
+            if(previous.Count>0) Differences.Add("Removed from selection   "+previous.Count);
+            if(repair || previous.Count*4>Count+previous.Count ||
+               ((mask&2)!=0 && (Torrents*4<torrents*3 || Resume*4<resume*3))) {
+                ReviewId=Fingerprint;
+                if(!repair || approval!=Fingerprint) throw new Problem(repair?"Review":"Drop");
+            }
+            copyMask=mask;
+            CheckDatabase();
+        }
+        public string SaveVersion(string folder,byte[] key,long budget) {
+            if(Manifest==null || committed || target!=Versions(folder)) throw new Problem("Review");
+            if(key==null || key.Length!=49 || (key[0]!=LegacyEncoding && key[0]!=Utf8Encoding)) throw new Problem("Profile");
+            long payload=8+Bytes;
+            foreach(var f in items) {
+                int nameLength=Utf.GetByteCount(f.RelativePath);
+                if(nameLength>2048) throw new Problem("LongPath");
+                payload+=12+nameLength;
+            }
+            long required=CurrentHeader+(payload/16+1)*16+TagLength;
+            if(required>ArchiveLimit || (budget>0 && required>budget)) throw new Problem("Budget");
+            committed=true;
+            Tree(target,true,true);
+            string id=DateTime.UtcNow.ToString("yyyyMMdd-HHmmss",System.Globalization.CultureInfo.InvariantCulture)
+                +"-"+Guid.NewGuid().ToString("N")+".qbk";
+            string final=VersionPath(folder,id);
+            string temp=final+".part";
+            byte[] salt=new byte[16], nonce=new byte[32], iv=new byte[16];
+            Buffer.BlockCopy(key,1,salt,0,16);
+            using(var rng=RandomNumberGenerator.Create()) { rng.GetBytes(nonce); rng.GetBytes(iv); }
+            byte[] master=null;
+            bool created=false;
+            using(PinFolder(target,true)) try {
+                using(var stream=OpenChecked(temp,true,true,false)) {
+                    created=true;
+                    master=Extract(Unpack(key,salt,key[0]),nonce);
+                    stream.Write(CurrentMagic,0,8);
+                    stream.WriteByte(key[0]);
+                    stream.Write(salt,0,16);
+                    stream.Write(nonce,0,32);
+                    stream.Write(iv,0,16);
+                    using(var aes=Cipher(master,iv,false))
+                    using(var enc=new CryptoStream(stream,aes.CreateEncryptor(),CryptoStreamMode.Write,true))
+                    using(var writer=new BinaryWriter(enc,Utf,true)) {
+                        writer.Write(Groups); writer.Write(Count);
+                        int index=0;
+                        foreach(var f in items) {
+                            Progress("Encrypting",index++);
+                            byte[] name=Utf.GetBytes(f.RelativePath.Replace('\\','/'));
+                            if(name.Length>2048) throw new Problem("LongPath");
+                            writer.Write(name.Length); writer.Write(name); writer.Write(f.Size);
+                            if(Digest(f.Source,false,enc)!=f.Digest) throw new Problem("Changing");
+                        }
+                    }
+                    ArchiveBytes=stream.Length+32;
+                    if(ArchiveBytes>ArchiveLimit || (budget>0 && ArchiveBytes>budget)) throw new Problem("Budget");
+                    byte[] tag=Tag(stream,stream.Length,master,false);
+                    stream.Write(tag,0,32); stream.Flush(true);
+                    using(var sha=SHA256.Create()) ArchiveHash=Hex(HashRange(stream,stream.Length,sha));
+                }
+                var check=new CopyJob(stop,bus);
+                check.config=config; check.data=data; check.target=target; check.onlinePath=onlinePath; check.Scan(copyMask);
+                if(!keys.SetEquals(check.keys)) throw new Problem("Changing");
+                foreach(var f in items) {
+                    var fi=new FileInfo(f.Source);
+                    if(!fi.Exists || f.Size!=fi.Length || f.Stamp!=fi.LastWriteTimeUtc.Ticks) throw new Problem("Changing");
+                }
+                CheckDatabase(); Cancel();
+                File.Move(temp,final); created=false;
+                VerifyVersion(folder,id,ArchiveHash,false);
+                return id;
+            } finally {
+                Array.Clear(buffer,0,buffer.Length); Clear(master);
+                if(created) Cleanup(temp);
+            }
+        }
+        // Never pass the trailing MAC into the CBC reader.
+        sealed class Bounded : Stream {
+            readonly Stream input;
+            long left;
+            internal Bounded(Stream source,long size) { input=source; left=size; }
+            public override int Read(byte[] b,int off,int count) {
+                int n=input.Read(b,off,(int)Math.Min(left,count)); left-=n; return n;
+            }
+            public override bool CanRead {get{return true;}}
+            public override bool CanWrite {get{return false;}}
+            public override bool CanSeek {get{return false;}}
+            public override long Length {get{throw new NotSupportedException();}}
+            public override long Position {get{throw new NotSupportedException();}set{throw new NotSupportedException();}}
+            public override void Flush(){}
+            public override long Seek(long offset,SeekOrigin origin){throw new NotSupportedException();}
+            public override void SetLength(long size){throw new NotSupportedException();}
+            public override void Write(byte[] b,int off,int n){throw new NotSupportedException();}
+        }
+        public void ClearStage() {
+            if(stage==null) return;
+            foreach(string path in scratchFiles) {
+                try {
+                    string dir=Path.GetDirectoryName(path);
+                    if(Tree(dir,false,false)) using(PinFolder(dir,false)) {
+                        if(Check(path,false,false,true)) File.Delete(path);
+                    }
+                    while(dir.StartsWith(stage+Path.DirectorySeparatorChar,Ignore)) {
+                        Directory.Delete(dir,false);
+                        dir=Path.GetDirectoryName(dir);
+                    }
+                } catch(IOException) {} catch(UnauthorizedAccessException) {} catch(Problem) {}
+            }
+            try { Directory.Delete(stage,false); } catch(IOException) {} catch(UnauthorizedAccessException) {}
+            stage=null;
+        }
+        public void PreviewVersion(string file,byte[] key,System.Security.SecureString password,string roaming,
+                                   string local,string root,int selected) {
+            ClientClosed();
+            string path=Canonical(file);
+            root=Canonical(root);
+            if(!path.EndsWith(".qbk",Ignore) || !Tree(Path.GetDirectoryName(path),true,false)) throw new Problem("Paths");
+            Check(path,true,false,false);
+            if(Overlap(root,Canonical(roaming)) || Overlap(root,Canonical(local))) throw new Problem("Unsafe");
+            byte[] master=null;
+            try {
+                var ledger=new Dictionary<string,string>();
+                int mask;
+                using(var input=OpenChecked(path,false,true,false)) {
+                    if(input.Length<88 || input.Length>ArchiveLimit) throw new Problem("Damaged");
+                    byte[] magic=ReadExact(input,8);
+                    bool legacy=Same(magic,Magic);
+                    if(!legacy && !Same(magic,CurrentMagic)) throw new Problem("Damaged");
+                    int header=legacy?40:CurrentHeader;
+                    long length=input.Length-header-TagLength;
+                    if(length<16) throw new Problem("Damaged");
+                    byte encoding=legacy?LegacyEncoding:ReadExact(input,1)[0];
+                    var salt=ReadExact(input,16);
+                    var nonce=legacy?null:ReadExact(input,32);
+                    var iv=ReadExact(input,16);
+                    master=password!=null?Derive(password,salt,encoding,false):Unpack(key,salt,encoding);
+                    if(!legacy) master=Extract(master,nonce);
+                    var tag=Tag(input,input.Length-TagLength,master,legacy);
+                    if(!Same(tag,ReadExact(input,TagLength))) throw new Problem("Unlock");
+                    input.Position=header;
+                    stage=Path.Combine(root,"Preview-"+Guid.NewGuid().ToString("N"));
+                    if(Tree(stage,false,false)) throw new Problem("Unsafe");
+                    using(var aes=Cipher(master,iv,legacy))
+                    using(var dec=new CryptoStream(new Bounded(input,length),aes.CreateDecryptor(),CryptoStreamMode.Read))
+                    using(var reader=new BinaryReader(dec,Utf)) {
+                        mask=reader.ReadInt32();
+                        int count=reader.ReadInt32();
+                        if(count<1 || count>100000 || mask<1 || mask>31) throw new Problem("Limit");
+                        long sum=0;
+                        for(int i=0;i<count;i++) {
+                            Cancel();
+                            int len=reader.ReadInt32();
+                            if(len<1 || len>2048) throw new Problem("Unsafe");
+                            string[] pieces=Utf.GetString(ReadExact(dec,len)).Split('/');
+                            if(pieces.Length<4 || pieces.Length>10 || pieces[0]!="AppData" ||
+                               (pieces[1]!="Roaming" && pieces[1]!="Local") || pieces[2]!="qBittorrent") throw new Problem("Unsafe");
+                            foreach(string part in pieces) SafeLeaf(part);
+                            string relative=Path.Combine(pieces);
+                            string dest=Canonical(Path.Combine(stage,"qBittorrent",relative));
+                            long remaining=reader.ReadInt64();
+                            if(remaining<0 || remaining>MaxFile || (sum+=remaining)>16L*1024*1024*1024) throw new Problem("Limit");
+                            string dir=Path.GetDirectoryName(dest);
+                            Tree(dir,false,true);
+                            using(PinFolder(dir,false))
+                            using(var stream=OpenChecked(dest,true,false,false))
+                            using(var sha=SHA256.Create()) {
+                                scratchFiles.Add(dest);
+                                while(remaining>0) {
+                                    Cancel();
+                                    int n=dec.Read(buffer,0,(int)Math.Min(remaining,buffer.Length));
+                                    if(n==0) throw new Problem("Damaged");
+                                    stream.Write(buffer,0,n); sha.TransformBlock(buffer,0,n,null,0); remaining-=n;
+                                }
+                                sha.TransformFinalBlock(buffer,0,0);
+                                ledger.Add(Key(relative),Hex(sha.Hash));
+                            }
+                        }
+                        if(dec.ReadByte()!=-1) throw new Problem("Damaged");
+                    }
+                }
+                // Apply the same extension, group, conflict and rollback checks as a plain backup.
+                string safe=Path.Combine(root,"Snapshots");
+                Tree(safe,false,true);
+                Preview(roaming,local,stage,safe,mask,selected,Ledger(ledger));
+                safety=Path.Combine(root,"Recovery",RecoveryId);
+            } catch { ClearStage(); throw; }
+            finally { Array.Clear(buffer,0,buffer.Length); if(master!=null) Array.Clear(master,0,master.Length); }
+        }
+    }
+}
+
+// Opt-in only. Use the Windows SQLite engine's online backup API to copy
+// committed pages (including WAL changes) instead of copying open files.
+namespace PortSyncBackup {
+    public sealed partial class CopyJob {
+        string onlinePath;
+        const string Engine="winsqlite3.dll";
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        [DllImport(Engine,CallingConvention=CallingConvention.Cdecl)]
+        static extern int sqlite3_open_v2(byte[] path,out IntPtr db,int flags,IntPtr vfs);
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        [DllImport(Engine,CallingConvention=CallingConvention.Cdecl)]
+        static extern int sqlite3_close(IntPtr db);
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        [DllImport(Engine,CallingConvention=CallingConvention.Cdecl)]
+        static extern IntPtr sqlite3_backup_init(IntPtr output,string targetName,IntPtr input,string sourceName);
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        [DllImport(Engine,CallingConvention=CallingConvention.Cdecl)]
+        static extern int sqlite3_backup_step(IntPtr job,int pages);
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        [DllImport(Engine,CallingConvention=CallingConvention.Cdecl)]
+        static extern int sqlite3_backup_finish(IntPtr job);
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        [DllImport(Engine,CallingConvention=CallingConvention.Cdecl)]
+        static extern int sqlite3_exec(IntPtr db,string sql,Result callback,IntPtr arg,IntPtr err);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        delegate int Result(IntPtr arg,int count,IntPtr values,IntPtr names);
+
+        void Snapshot(string original,string temporary) {
+            IntPtr input=IntPtr.Zero,output=IntPtr.Zero;
+            const int ReadOnly=1, ReadWrite=2, PrivateCache=0x40000;
+            try {
+                if(sqlite3_open_v2(Utf.GetBytes(original+"\0"),out input,ReadOnly|PrivateCache,IntPtr.Zero)!=0 ||
+                   sqlite3_open_v2(Utf.GetBytes(temporary+"\0"),out output,ReadWrite|PrivateCache,IntPtr.Zero)!=0)
+                    throw new Problem("Database");
+                var timer=System.Diagnostics.Stopwatch.StartNew();
+                IntPtr copy=sqlite3_backup_init(output,"main",input,"main");
+                if(copy==IntPtr.Zero) throw new Problem("Database");
+                int finish;
+                try {
+                    for(;;) {
+                        Cancel();
+                        int rc=sqlite3_backup_step(copy,256);
+                        if(new FileInfo(temporary).Length>MaxFile) throw new Problem("Limit");
+                        if(rc==101) break; // SQLITE_DONE
+                        if(timer.Elapsed.TotalSeconds>=15 || (rc!=0 && rc!=5 && rc!=6)) throw new Problem("Database");
+                        if(rc!=0) Thread.Sleep(40);
+                    }
+                } finally { finish=sqlite3_backup_finish(copy); }
+                if(finish!=0) throw new Problem("Database");
+                bool valid=false;
+                Result report=delegate(IntPtr arg,int count,IntPtr values,IntPtr names) {
+                    valid=count==1 && Marshal.PtrToStringAnsi(Marshal.ReadIntPtr(values))=="ok";
+                    return valid ? 0 : 1;
+                };
+                if(sqlite3_exec(output,"PRAGMA quick_check(1)",report,IntPtr.Zero,IntPtr.Zero)!=0 || !valid)
+                    throw new Problem("Database");
+            } finally {
+                if(output!=IntPtr.Zero) sqlite3_close(output);
+                if(input!=IntPtr.Zero) sqlite3_close(input);
+            }
+        }
+
+        public bool BeginOnline(string local,string root) {
+            string folder=Canonical(local);
+            string dest=Canonical(root);
+            if(Overlap(folder,dest) || !Tree(folder,false,false) || !Tree(dest,false,false)) throw new Problem("Unsafe");
+            string file=Path.Combine(folder,"torrents.db");
+            if(!Check(file,false,false,true)) return false;
+            // A closed, settled database already has a safe file-copy path.
+            bool active=false,wal=false,shm=false;
+            foreach(var p in System.Diagnostics.Process.GetProcessesByName("qbittorrent")) { active=true; p.Dispose(); }
+            foreach(string ext in new string[]{"-wal","-shm","-journal"}) {
+                string side=file+ext;
+                if(Check(side,false,false,true)) {
+                    if(!Windows) throw new Problem("Database");
+                    if(ext=="-journal") throw new Problem("Database");
+                    if(ext=="-wal") wal=true;
+                    if(ext=="-shm") shm=true;
+                    using(var h=CreateFileW(side,ReadAttributes,3,IntPtr.Zero,OpenExisting,InspectLink,IntPtr.Zero)) Verify(h,side,false,false);
+                    active=true;
+                }
+            }
+            // Never ask SQLite to reconstruct a missing WAL index on the live profile.
+            if(wal!=shm) throw new Problem("Database");
+            if(!active) return false;
+            if(!Windows || onlinePath!=null) throw new Problem("Database");
+            using(PinFolder(dest,false))
+            using(PinFolder(folder,false))
+            using(var guard=new FileStream(file,FileMode.Open,FileAccess.Read,FileShare.ReadWrite)) {
+                Verify(guard.SafeFileHandle,file,false,false);
+                if(guard.Length==0 || guard.Length>MaxFile) throw new Problem("Limit");
+                bus["Progress"]="Checking committed SQLite pages";
+                string path=Path.Combine(dest,"sqlite-"+Guid.NewGuid().ToString("N")+".tmp");
+                using(OpenChecked(path,true,false,false)) onlinePath=path;
+                try { Snapshot(file,path); }
+                catch(DllNotFoundException) { throw new Problem("Database"); }
+                catch(EntryPointNotFoundException) { throw new Problem("Database"); }
+                foreach(string ext in new string[]{"-wal","-shm","-journal"})
+                    if(Check(path+ext,false,false,true)) throw new Problem("Database");
+                return true;
+            }
+        }
+        public void EndOnline() {
+            if(onlinePath==null) return;
+            try { CleanupOnline(); }
+            catch(Exception failure) { PortSyncLocal.Diagnostics.Record(PortSyncLocal.Stage.Cleanup,failure); }
+            finally { onlinePath=null; }
+        }
+        void CleanupOnline() {
+            string parent=Path.GetDirectoryName(onlinePath);
+            if(Tree(parent,false,false)) using(PinFolder(parent,false)) {
+                foreach(string ext in new string[]{"-wal","-shm","-journal",""}) {
+                    string path=onlinePath+ext;
+                    if(Check(path,false,false,true)) Cleanup(path);
+                }
+            }
+            onlinePath=null;
+        }
+    }
+}
+
+namespace PortSyncDesktop {
+    using System;
+    using System.Threading;
+    using System.Net.NetworkInformation;
+
+    public sealed class NetworkPulse : IDisposable {
+        public readonly AutoResetEvent Signal = new AutoResetEvent(false);
+        readonly object gate = new object();
+        readonly Timer timer;
+        bool closed;
+        public NetworkPulse() {
+            timer = new Timer(Notify, null, Timeout.Infinite, Timeout.Infinite);
+            try { NetworkChange.NetworkAddressChanged += Changed; }
+            catch { timer.Dispose(); Signal.Dispose(); throw; }
+        }
+        void Changed(object sender, EventArgs args) {
+            lock (gate) {
+                if (!closed) timer.Change(1500, Timeout.Infinite);
+            }
+        }
+        void Notify(object state) {
+            lock (gate) {
+                if (!closed) Signal.Set();
+            }
+        }
+        public void Dispose() {
+            lock (gate) {
+                if (closed) return;
+                closed = true;
+            }
+            try { NetworkChange.NetworkAddressChanged -= Changed; }
+            finally { timer.Dispose(); Signal.Dispose(); }
+        }
+    }
+}
+
+namespace PortSyncDesktop {
+    using System;
+    using System.IO;
+    using System.Xml;
+    using System.Runtime.InteropServices;
+    using System.Collections.Generic;
+    using System.Text.RegularExpressions;
+
     // Only the app's constant XAML is tokenized. All choices are assigned as
     // typed brushes or colors afterwards, never parsed as markup or URIs.
     public sealed class Palette {
@@ -1532,25 +3292,39 @@ namespace PortSyncDesktop {
             int n=raw.Length-6;
             return "#"+raw.Substring(0,n)+Tint(Number(raw.Substring(n)),emblem).ToString("X6");
         }
-        static readonly Regex paints = new Regex(@"\b(Background|Foreground|CaretBrush|BorderBrush|Stroke|Fill|Color|Value)=""#([a-fA-F0-9]{6}|[a-fA-F0-9]{8})""");
+        static XmlDocument Template(string markup) {
+            var document=new XmlDocument { PreserveWhitespace=true, XmlResolver=null };
+            var settings=new XmlReaderSettings { DtdProcessing=DtdProcessing.Prohibit, XmlResolver=null };
+            using(var input=new StringReader(markup))
+            using(var reader=XmlReader.Create(input,settings)) document.Load(reader);
+            return document;
+        }
+        static readonly HashSet<string> PaintAttributes=new HashSet<string> {
+            "Background","Foreground","CaretBrush","BorderBrush","Stroke","Fill","Color","Value"
+        };
         public static string Bind(string markup) {
-            // The shared gradient brushes and the window icon are cloned
-            // separately. WPF cannot share a dynamic gradient across owners.
-            int start=markup.IndexOf("<Style ",StringComparison.Ordinal);
-            int a=markup.IndexOf("<Window.Icon>",StringComparison.Ordinal);
-            int b=markup.IndexOf("</Window.Icon>",StringComparison.Ordinal);
-            string text=paints.Replace(markup,delegate(Match m){
-                if (m.Index<start && m.Groups[1].Value=="Color" || a>=0 && m.Index>a && m.Index<b) return m.Value;
-                string prop=m.Groups[1].Value;
-                return prop+"=\"{DynamicResource "+(prop=="Color"?"Tone":"Ink")+m.Groups[2].Value+"}\"";
-            });
-            foreach(string id in new string[]{"Primary","Surface","Rim","Lilac"})
-                text=text.Replace("{StaticResource "+id+"}","{DynamicResource Live"+id+"}");
-            return text;
+            var document=Template(markup);
+            bool styles=false;
+            foreach(XmlElement element in document.SelectNodes("//*")) {
+                if(element.LocalName=="Style") styles=true;
+                if(element.SelectSingleNode("ancestor-or-self::*[local-name()='Window.Icon']")!=null) continue;
+                foreach(XmlAttribute attr in element.Attributes) {
+                    string value=attr.Value;
+                    foreach(string id in new string[]{"Primary","Surface","Rim","Lilac"})
+                        if(value=="{StaticResource "+id+"}") attr.Value="{DynamicResource Live"+id+"}";
+                    if(!PaintAttributes.Contains(attr.Name) || (attr.Name=="Color" && !styles)) continue;
+                    if(!Regex.IsMatch(value,@"\A#(?:[A-Fa-f0-9]{6}|[A-Fa-f0-9]{8})\z")) continue;
+                    string prefix=attr.Name=="Color"?"Tone":"Ink";
+                    attr.Value="{DynamicResource "+prefix+value.Substring(1)+"}";
+                }
+            }
+            return document.OuterXml;
         }
         public void Define(string boundMarkup) {
-            foreach (Match m in Regex.Matches(boundMarkup,@"\{DynamicResource ((?:Ink|Tone)([0-9A-Fa-f]{6,8}))\}"))
-                Paints[m.Groups[1].Value]=Ink(m.Groups[2].Value,false);
+            foreach(XmlAttribute attr in Template(boundMarkup).SelectNodes("//@*")) {
+                Match m=Regex.Match(attr.Value,@"\A\{DynamicResource ((?:Ink|Tone)([0-9A-Fa-f]{6,8}))\}\z");
+                if(m.Success) Paints[m.Groups[1].Value]=Ink(m.Groups[2].Value,false);
+            }
         }
         // Return the physical work area in DIPs. Adapt to very narrow and
         // short desktops only after ordinary vertical scrolling is exhausted.
@@ -1746,853 +3520,514 @@ namespace PortSyncDesktop {
         }
     }
 }
-'@
-}
-
-function Get-TrayArtwork {
-    param([bool]$Verified=$false,[int]$Size=16)
-    Initialize-TrayGraphics
-    return ,([PortSyncDesktop.Native]::Artwork($Verified,$Size))
-}
-
-function Initialize-BackupEngine {
-    if ('PortSyncBackup.CopyJob' -as [type]) { return }
-    # bundle: Storage.cs
-    Add-Type -TypeDefinition @'
-using System;
-using System.Collections;
-using System.Collections.Generic;
-using System.IO;
-using System.Text;
-using System.Security.Cryptography;
-using System.Runtime.InteropServices;
-using Microsoft.Win32.SafeHandles;
-using System.Threading;
-using System.Text.RegularExpressions;
 
 namespace PortSyncLocal {
-    public sealed class Listener {
-        public string LocalAddress {get; private set;}
-        public int OwningProcess {get; private set;}
-        [DllImport("iphlpapi.dll",SetLastError=true)]
-        static extern uint GetExtendedTcpTable(IntPtr table,ref int length,bool ordered,int family,int kind,uint reserved);
+    using System.Diagnostics;
+    using System.Net;
+    using System.Net.Sockets;
+    using System.Threading.Tasks;
 
-        // Ask Windows for local listening sockets only. Return just the
-        // configured Web UI port. Never retain results between API calls.
-        static void Read(int port,int family,List<Listener> found) {
-            int size=0;
-            const int listeners=3;
-            if (GetExtendedTcpTable(IntPtr.Zero,ref size,false,family,listeners,0)!=122)
-                throw new IOException();
-            for (int attempt=0;attempt<3;attempt++) {
-                if (size<4 || size>4194304) throw new IOException();
-                int capacity=size;
-                IntPtr ptr=Marshal.AllocHGlobal(size);
-                try {
-                    uint result=GetExtendedTcpTable(ptr,ref size,false,family,listeners,0);
-                    if (result==122) continue;
-                    if (result!=0 || size>capacity || size<4) throw new IOException();
-                    // MIB_TCPROW_OWNER_PID and MIB_TCP6ROW_OWNER_PID.
-                    int count=Marshal.ReadInt32(ptr), stride=family==2?24:56;
-                    if (count<0 || count>(size-4)/stride) throw new IOException();
-                    for (int i=0;i<count;i++) {
-                        int off=4+i*stride, p=off+(family==2?8:20);
-                        if ((Marshal.ReadByte(ptr,p)*256+Marshal.ReadByte(ptr,p+1))!=port) continue;
-                        var addr=new byte[family==2?4:16];
-                        Marshal.Copy(IntPtr.Add(ptr,off+(family==2?4:0)),addr,0,addr.Length);
-                        found.Add(new Listener { LocalAddress=new System.Net.IPAddress(addr).ToString(),
-                            OwningProcess=Marshal.ReadInt32(ptr,off+stride-4) });
-                    }
-                    return;
-                } finally { Marshal.FreeHGlobal(ptr); }
+    public enum Stage { Poll, Backup, Cleanup, Tray, Settings, Startup }
+    public static class Diagnostics {
+        static readonly Queue<string> log=new Queue<string>();
+        public static void Record(Stage stage,Exception error) {
+            if(error==null || !Enum.IsDefined(typeof(Stage),stage)) return;
+            Exception root=error.GetBaseException();
+            string kind=root.GetType().Name;
+            switch(kind) {
+                case "IOException": case "SocketException": case "TimeoutException":
+                case "UnauthorizedAccessException": case "InvalidOperationException":
+                case "InvalidDataException": case "ArgumentException": case "Win32Exception":
+                case "CryptographicException": case "Problem": case "FileNotFoundException": break;
+                default: kind="Exception"; break;
             }
-            throw new IOException();
+            string row=DateTime.UtcNow.ToString("HH:mm:ss",System.Globalization.CultureInfo.InvariantCulture)
+                +"Z  "+stage+"  "+kind+"  0x"+root.HResult.ToString("X8");
+            lock(log) {
+                if(log.Count>=32) log.Dequeue();
+                log.Enqueue(row);
+            }
         }
-        public static Listener[] ForPort(int port) {
-            if (port<1024 || port>65535) throw new ArgumentOutOfRangeException("port");
-            var found=new List<Listener>();
-            Read(port,2,found);
-            Read(port,23,found);
-            return found.ToArray();
+        public static string[] Snapshot() { lock(log) return log.ToArray(); }
+        public static void Clear() { lock(log) log.Clear(); }
+    }
+
+    [Flags]
+    public enum WebExceptionFlags {
+        TorrentUPnP=1, WebUPnP=2, ReverseProxy=4, Clickjacking=8, WebUIWhitelist=16,
+        WhitelistScope=32, CSRF=64, HostHeader=128, LocalLogin=256,
+        UnrestrictedList=WebUIWhitelist|WhitelistScope
+    }
+
+    // Read through EOF even after the capture limit. Neither pipe may block the child.
+    public static class ClientOutput {
+        static async Task<string> Drain(StreamReader reader, bool capture) {
+            char[] buffer=new char[1024];
+            var text=new StringBuilder(101);
+            for (;;) {
+                int n=await reader.ReadAsync(buffer,0,buffer.Length).ConfigureAwait(false);
+                if(n==0) return text.ToString();
+                if(capture && text.Length<101) text.Append(buffer,0,Math.Min(n,101-text.Length));
+            }
+        }
+        public static string Read(Process child,int timeout) {
+            Task<string> output=Drain(child.StandardOutput,true);
+            Task<string> error=Drain(child.StandardError,false);
+            if (!child.WaitForExit(timeout)) {
+                try { child.Kill(); }
+                catch (InvalidOperationException) { }
+                catch (System.ComponentModel.Win32Exception) { }
+                throw new TimeoutException();
+            }
+            if(!Task.WaitAll(new Task[]{output,error},1000)) throw new TimeoutException();
+            if(child.ExitCode!=0 || output.Result.Length>100) throw new InvalidDataException();
+            return output.Result.Trim();
+        }
+    }
+
+    public sealed class Lease {
+        public readonly int Port, Lifetime;
+        internal Lease(int port,int seconds) { Port=port; Lifetime=seconds; }
+    }
+
+    // The caller supplies a connected IPv4 socket pinned to the chosen VPN.
+    public static class Pmp {
+        const int Tcp=2, Udp=1, RequestedSeconds=60, MinSeconds=30;
+        static int Word(byte[] bytes,int pos) { return 256*bytes[pos]+bytes[pos+1]; }
+        static bool Valid(int port) { return port>=1024 && port<=65535; }
+        public static byte[] Packet(int protocol,int local,int external,int seconds) {
+            if((protocol!=Tcp && protocol!=Udp) || !Valid(local) || (external!=0 && !Valid(external))
+                || seconds<0 || seconds>65535) throw new ArgumentException();
+            return new byte[]{0,(byte)protocol,0,0,(byte)(local>>8),(byte)local,
+                (byte)(external>>8),(byte)external,0,0,(byte)(seconds>>8),(byte)seconds};
+        }
+        public static Lease Parse(byte[] reply,int protocol,int local) {
+            if(reply==null || reply.Length!=16 || reply[0]!=0 || reply[1]!=128+protocol
+                || Word(reply,8)!=local) throw new InvalidDataException("Packet");
+            int result=Word(reply,2);
+            if(result!=0) throw new InvalidDataException("Rejected "+result);
+            int port=Word(reply,10);
+            long ttl=65536L*Word(reply,12)+Word(reply,14);
+            if(!Valid(port) || ttl<MinSeconds) throw new InvalidDataException("Grant");
+            return new Lease(port,(int)Math.Min(ttl,RequestedSeconds));
+        }
+        static Lease Exchange(UdpClient socket,int protocol,int local,int external,bool releasing=false) {
+            byte[] packet=Packet(protocol,local,external,releasing ? 0 : RequestedSeconds);
+            var remote=(IPEndPoint)socket.Client.RemoteEndPoint;
+            // RFC 6886 exponential delays, bounded for an interactive watcher.
+            for(int delay=250;delay<=2000;delay*=2) {
+                socket.Send(packet,packet.Length);
+                var timer=Stopwatch.StartNew();
+                while(timer.ElapsedMilliseconds<delay) {
+                    socket.Client.ReceiveTimeout=Math.Max(1,delay-(int)timer.ElapsedMilliseconds);
+                    IPEndPoint from=new IPEndPoint(IPAddress.Any,0);
+                    byte[] reply;
+                    try { reply=socket.Receive(ref from); }
+                    catch(SocketException e) {
+                        if(e.SocketErrorCode==SocketError.TimedOut || e.SocketErrorCode==SocketError.WouldBlock) break;
+                        throw;
+                    }
+                    if(!remote.Equals(from) || reply.Length!=16 || reply[0]!=0 ||
+                       reply[1]!=128+protocol || Word(reply,8)!=local) continue;
+                    if(Word(reply,2)!=0) throw new InvalidDataException("Rejected "+Word(reply,2));
+                    bool released=Word(reply,12)==0 && Word(reply,14)==0;
+                    // A delayed grant cannot confirm deletion and vice versa.
+                    if(releasing) {
+                        if(released) return null;
+                        continue;
+                    }
+                    if(released) continue;
+                    return Parse(reply,protocol,local);
+                }
+            }
+            if(releasing) throw new InvalidDataException("Release");
+            throw new TimeoutException();
+        }
+
+        // The renewal deadline is a scheduling hint. Check an in-flight write
+        // against the actual lease using wall time and monotonic elapsed time.
+        public static bool Usable(DateTimeOffset start, DateTimeOffset expiry, DateTimeOffset now,
+                                  TimeSpan elapsed) {
+            TimeSpan margin=TimeSpan.FromSeconds(2);
+            return start<=now && expiry-now>margin && elapsed>=TimeSpan.Zero &&
+                expiry-start>elapsed+margin;
+        }
+
+        static void Release(UdpClient socket,int protocol,int local) {
+            // Never use internal port zero (delete-all).
+            byte[] packet=Packet(protocol,local,0,0);
+            try { socket.Send(packet,packet.Length); } catch(SocketException) {}
+        }
+        public static Lease Acquire(UdpClient socket,int preferred,int listening,int webPort) {
+            int local=preferred==0?listening:preferred;
+            if(!Valid(local) || local==webPort) throw new InvalidDataException("Local");
+            var timer=Stopwatch.StartNew();
+            Lease tcp=Exchange(socket,Tcp,local,preferred);
+            if(preferred==0 && tcp.Port!=local) {
+                // The client has only one port setting. Negotiate the new
+                // internal port too, never advertise a translated mismatch.
+                Exchange(socket,Tcp,local,0,true);
+                if(tcp.Port==webPort) throw new InvalidDataException("Web");
+                local=tcp.Port;
+                tcp=Exchange(socket,Tcp,local,local);
+            }
+            Lease udp=null;
+            try {
+                if(tcp.Port!=local) throw new InvalidDataException("Mismatch");
+                udp=Exchange(socket,Udp,local,local);
+                if(udp.Port!=local) throw new InvalidDataException("Mismatch");
+                int remaining=Math.Min(udp.Lifetime,tcp.Lifetime)-(int)Math.Ceiling(timer.Elapsed.TotalSeconds);
+                if(remaining<20) throw new TimeoutException();
+                return new Lease(local,remaining);
+            } catch {
+                if(udp!=null) Release(socket,Udp,local);
+                Release(socket,Tcp,local);
+                throw;
+            }
+        }
+    }
+}
+
+// Shared code. Keep this file independent of WPF, PowerShell and the Windows host.
+namespace PortSyncLocal {
+    using System.Collections;
+    using System.Diagnostics;
+    using System.Globalization;
+    using System.Runtime.Serialization.Json;
+    using System.Xml;
+
+    // Match decoded fields, even if two hosts escape or order them differently.
+    // The form containing the credentials never reaches this reader.
+    public static class ProfileHeader {
+        static readonly string[] fields = {
+            "Port","Address","Interval","Hide","Motion","Alerts","Source","Adapter","FixedPort",
+            "PortFile","Gateway","MaxAge","Skip","Paused","ClientPath","ClientHash","Restart","Rebind"
+        };
+        static string Kind(string field) {
+            switch (field) {
+                case "Port": case "Interval": case "FixedPort": case "MaxAge": case "Skip":
+                    return "number";
+                case "Hide": case "Motion": case "Alerts": case "Paused": case "Restart": case "Rebind":
+                    return "boolean";
+                default: return "string";
+            }
+        }
+        public static Hashtable Decode(string header) {
+            if (header == null || header.Length > 8192 || !header.StartsWith("v6|",StringComparison.Ordinal))
+                throw new InvalidDataException();
+            byte[] bytes = Convert.FromBase64String(header.Substring(3));
+            if (Convert.ToBase64String(bytes) != header.Substring(3)) throw new InvalidDataException();
+            var result = new Hashtable(StringComparer.Ordinal);
+            var limits = new XmlDictionaryReaderQuotas {
+                MaxDepth=3, MaxStringContentLength=1024, MaxNameTableCharCount=1024
+            };
+            using (var reader=JsonReaderWriterFactory.CreateJsonReader(bytes,0,bytes.Length,
+                        new UTF8Encoding(false,true),limits,null)) {
+                if (reader.MoveToContent()!=XmlNodeType.Element || reader.GetAttribute("type")!="object")
+                    throw new InvalidDataException();
+                reader.ReadStartElement("root");
+                while (reader.MoveToContent()==XmlNodeType.Element) {
+                    string name=reader.LocalName;
+                    if (Array.IndexOf(fields,name)<0 || result.ContainsKey(name) ||
+                        reader.NamespaceURI.Length!=0 || reader.GetAttribute("type")!=Kind(name))
+                        throw new InvalidDataException();
+                    string text=reader.ReadElementContentAsString();
+                    switch (Kind(name)) {
+                        case "number":
+                            int n;
+                            if (!Int32.TryParse(text,NumberStyles.None,CultureInfo.InvariantCulture,out n)
+                                || n.ToString(CultureInfo.InvariantCulture)!=text) throw new InvalidDataException();
+                            result.Add(name,n);
+                            break;
+                        case "boolean":
+                            if (text!="true" && text!="false") throw new InvalidDataException();
+                            result.Add(name,text=="true");
+                            break;
+                        default: result.Add(name,text); break;
+                    }
+                }
+                reader.ReadEndElement();
+                if (!reader.EOF || result.Count!=fields.Length) throw new InvalidDataException();
+            }
+            return result;
+        }
+    }
+
+    public static class BackupSchedule {
+        // Calendar slots repeat by local date. Elapsed intervals advance in UTC,
+        // including both occurrences of a repeated hour after daylight saving ends.
+        public static string Slot(DateTimeOffset now, TimeZoneInfo zone, string time, int hours) {
+            TimeSpan at;
+            if (hours<0 || hours>720 || !TimeSpan.TryParseExact(time,@"hh\:mm",CultureInfo.InvariantCulture,out at))
+                throw new ArgumentException("Schedule");
+            if (hours==0 || hours==24 || hours==168) {
+                DateTime wall=TimeZoneInfo.ConvertTime(now,zone).DateTime;
+                DateTime start=wall.Date.Add(at);
+                if (wall<start) start=start.AddDays(-1);
+                if (hours==168) start=start.AddDays(-(((int)start.DayOfWeek+6)%7));
+                return start.ToString(hours==168?"yyyyMMddHHmm":"yyyyMMdd",CultureInfo.InvariantCulture);
+            }
+            DateTime anchor=new DateTime(2000,1,3).Add(at);
+            DateTime origin=anchor.Subtract(zone.GetUtcOffset(anchor));
+            double intervals=Math.Floor((now.UtcDateTime-origin).TotalHours/hours);
+            return origin.AddHours(intervals*hours).ToString("yyyyMMddHHmm",CultureInfo.InvariantCulture);
+        }
+    }
+
+    // One instance belongs to one watcher. Only a continuous sequence of
+    // matching observations can request a restart. Losing evidence resets the
+    // timer but must not clear the cooldown or rearm an attempted restart.
+    public sealed class RestartPolicy {
+        string owner, tunnel;
+        int port;
+        bool attempted, tracking;
+        TimeSpan first, last;
+        TimeSpan? attemptedAt;
+        public void Interrupt() { tracking=false; }
+        public bool Observe(string status, bool enabled, string process, string adapter, int number, TimeSpan now) {
+            if (status=="Connected") attempted=false;
+            if (!enabled || status!="Disconnected" || attempted || String.IsNullOrEmpty(process) ||
+                String.IsNullOrEmpty(adapter) || number<1024 || number>65535 || now<TimeSpan.Zero) {
+                Interrupt();
+                return false;
+            }
+            if (!tracking || owner!=process || tunnel!=adapter || port!=number ||
+                now<last || now-last>TimeSpan.FromSeconds(65)) {
+                tracking=true;
+                owner=process;
+                tunnel=adapter;
+                port=number;
+                first=last=now;
+                return false;
+            }
+            last=now;
+            if (now-first<TimeSpan.FromMinutes(3) ||
+                (attemptedAt.HasValue && now-attemptedAt.Value<TimeSpan.FromMinutes(30))) return false;
+            attemptedAt=now;
+            attempted=true;
+            Interrupt();
+            return true;
+        }
+
+        // qBittorrent Preferences::setWinStartup emits a quoted pair, even
+        // when both values are empty. Null refuses replay, "" means no args.
+        public static string Arguments(string line,string executable) {
+            if (String.IsNullOrEmpty(executable) || String.IsNullOrEmpty(line) || line.Length>32767 ||
+                Regex.IsMatch(line,@"\p{Cc}")) return null;
+            line=line.Trim(' ');
+            string quoted="\""+executable+"\"";
+            if (line.Equals(executable,StringComparison.OrdinalIgnoreCase) ||
+                line.Equals(quoted,StringComparison.OrdinalIgnoreCase)) return "";
+            if (!line.StartsWith(quoted+" ",StringComparison.OrdinalIgnoreCase)) return null;
+            string args=line.Substring(quoted.Length+1);
+            var pair=Regex.Match(args,@"\A""--profile=([^""]*)"" ""--configuration=([^""]*)""\z");
+            if (!pair.Success) return null;
+            string profile=pair.Groups[1].Value, config=pair.Groups[2].Value;
+            if (profile.Length!=0) {
+                if (!Regex.IsMatch(profile,@"\A[A-Za-z]:[\\/][^:*?""<>|]+\z")) return null;
+                foreach (string leaf in profile.Substring(3).Split('\\','/'))
+                    if (leaf.Length==0 || leaf.EndsWith(".",StringComparison.Ordinal) ||
+                        leaf.EndsWith(" ",StringComparison.Ordinal)) return null;
+            }
+            if (Regex.IsMatch(config,@"[\\/:*?""<>|]|[. ]\z")) return null;
+            return args;
+        }
+    }
+
+    public enum ExitResult { Exited, Cancelled, TimedOut }
+    public static class ShutdownWait {
+        public const int TimeoutMs=60000;
+        public static ExitResult Wait(Process process, WaitHandle stop) {
+            return Until(process.WaitForExit,stop,TimeoutMs);
+        }
+        public static ExitResult Until(Func<int,bool> wait,WaitHandle stop,int timeoutMs) {
+            var clock=Stopwatch.StartNew();
+            while (stop==null || !stop.WaitOne(0)) {
+                long remaining=timeoutMs-clock.ElapsedMilliseconds;
+                if (remaining<=0) return ExitResult.TimedOut;
+                if (wait((int)Math.Min(250L,remaining)))
+                    return stop!=null && stop.WaitOne(0) ? ExitResult.Cancelled : ExitResult.Exited;
+            }
+            return ExitResult.Cancelled;
+        }
+    }
+
+    public sealed class PortGrant {
+        public readonly int Port;
+        public readonly DateTimeOffset Expires;
+        internal PortGrant(int port,DateTimeOffset expires) { Port=port; Expires=expires; }
+    }
+    public static class ProtonLog {
+        static Regex Pattern(string value) {
+            return new Regex(value,RegexOptions.CultureInvariant|RegexOptions.IgnoreCase,TimeSpan.FromMilliseconds(250));
+        }
+        static readonly Regex Relevant=Pattern(@"PortForwarding Status|Port forwarding (port|status) changed|Status updated to |Received VPN Status ");
+        static readonly Regex Time=Pattern(@"^(?<time>\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,7})?(?:Z|[+-]\d\d:\d\d))\s*\|");
+        static readonly Regex Tunnel=Pattern(@"Status updated to |Received VPN Status ");
+        static readonly Regex Connected=Pattern(@"Status updated to Connected(?:\.|$)|Received VPN Status 'Connected'");
+        static readonly Regex Changed=Pattern(@"changed from '[0-9]*' to '([1-9][0-9]{3,4})'\.");
+        static readonly Regex Grant=Pattern(@"^[^|]+\|\s*INFO\s*\|\s*PROCESS\.COMM\s*\|\s*Received PortForwarding Status 'SleepingUntilRefresh' triggered at '[^']+', Port pair ([1-9][0-9]{3,4})->\1, expiring in (\d\d:[0-5]\d:[0-5]\d)(?:\.\d+)?(?:\s|$)");
+        static bool Contains(string line,string part) {
+            return line.IndexOf(part,StringComparison.OrdinalIgnoreCase)>=0;
+        }
+        public static PortGrant Read(string text, DateTimeOffset after, DateTimeOffset now) {
+            if (String.IsNullOrEmpty(text) || text.Length>262144 || !text.EndsWith("\n",StringComparison.Ordinal))
+                return null;
+            PortGrant found=null;
+            bool disconnected=false;
+            int announced=0;
+            DateTimeOffset last=DateTimeOffset.MinValue, barrier=last, changedAt=last, granted=last;
+            using (var input=new StringReader(text)) {
+                string line;
+                while ((line=input.ReadLine())!=null) {
+                    if (!Relevant.IsMatch(line)) continue;
+                    DateTimeOffset stamp;
+                    if (line.Length>4096 || !DateTimeOffset.TryParse(Time.Match(line).Groups["time"].Value,
+                        CultureInfo.InvariantCulture,DateTimeStyles.None,out stamp)) {
+                        found=null;
+                        barrier=last;
+                        continue;
+                    }
+                    if (stamp>now || (last-stamp).TotalMilliseconds>2) return null;
+                    if (stamp<=after) continue;
+                    if (stamp>last) last=stamp;
+                    if (Tunnel.IsMatch(line)) {
+                        found=null;
+                        barrier=last;
+                        // An older connection event cannot undo a newer disconnect.
+                        disconnected=stamp<last || !Connected.IsMatch(line) || Contains(line,"Guest hole");
+                        continue;
+                    }
+                    if (Contains(line,"Port forwarding port changed")) {
+                        Match change=Changed.Match(line);
+                        announced=change.Success?Int32.Parse(change.Groups[1].Value,CultureInfo.InvariantCulture):0;
+                        changedAt=stamp;
+                        if (announced==0) barrier=last;
+                        if (found!=null && found.Port!=announced) found=null;
+                        continue;
+                    }
+                    if (Contains(line,"Port forwarding status changed") && Contains(line,"to 'SleepingUntilRefresh'.")) continue;
+                    Match lease=Grant.Match(line);
+                    TimeSpan life;
+                    if (disconnected || !lease.Success || !TimeSpan.TryParseExact(lease.Groups[2].Value,
+                            @"hh\:mm\:ss",CultureInfo.InvariantCulture,out life)) {
+                        found=null;
+                        barrier=last;
+                        continue;
+                    }
+                    int port=Int32.Parse(lease.Groups[1].Value,CultureInfo.InvariantCulture);
+                    double seconds=Math.Min(55.0,life.TotalSeconds-5.0);
+                    if (stamp<=barrier || port<1024 || port>65535 || seconds<=0 ||
+                        (stamp<=changedAt && announced!=port) ||
+                        (stamp<granted && found!=null && port!=found.Port)) {
+                        found=null;
+                        continue;
+                    }
+                    found=new PortGrant(port,stamp.AddSeconds(seconds));
+                    granted=stamp;
+                }
+            }
+            return found!=null && found.Expires>now?found:null;
         }
     }
 }
 
 namespace PortSyncBackup {
-    // Only explicit local reviews display relative names. No file names
-    // in persistent history, notifications or error messages.
-    public sealed class Problem : Exception {
-        public string Code;
-        public Problem(string code) : base(code) { Code = code; }
+    // Pending deletion is a separate ledger. It never grants permission to
+    // remove an unrecognized file or an active recovery point.
+    public sealed class RetiredArchive {
+        public string Id { get; private set; }
+        public string Hash { get; private set; }
+        public bool Deferred { get; private set; }
+        internal RetiredArchive(string id,string hash,bool deferred) {
+            Id=id;
+            Hash=hash;
+            Deferred=deferred;
+        }
     }
 
-    public sealed class CopyJob {
-        static readonly bool Windows = Path.DirectorySeparatorChar == '\\';
-        static readonly StringComparison Ignore = StringComparison.OrdinalIgnoreCase;
-        const long MaxFile = 512L * 1024 * 1024;
-        readonly WaitHandle stop;
-        readonly Hashtable bus;
-        readonly List<Item> items = new List<Item>();
-        readonly Dictionary<string,string> previous = new Dictionary<string,string>();
-        readonly HashSet<string> keys = new HashSet<string>();
-        string target, config, data, database;
-        long total;
-        int visited;
-        public int Torrents, Resume, Changed;
-        public long Bytes { get { return total; } }
-        public int Count { get { return items.Count; } }
-        public bool Icon;
-        public string Manifest, Known, Pending, ReviewId;
-        public readonly List<string> Differences=new List<string>();
-        bool reconciling;
-        int copyMask;
-        public CopyJob(WaitHandle signal, Hashtable shared) { stop=signal; bus=shared; }
+    public sealed class RetirementQueue {
+        public const int Capacity=128;
+        readonly HashSet<string> active;
+        readonly List<RetiredArchive> queue=new List<RetiredArchive>();
+        readonly Dictionary<string,string> seen=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
+        public int Released { get; private set; }
+        public int Deferred { get; private set; }
+        public int Failures { get { return queue.Count-Deferred; } }
+        public RetiredArchive[] Entries { get { return queue.ToArray(); } }
 
-        [StructLayout(LayoutKind.Sequential)]
-        struct TagInfo { public uint Attributes, Tag; }
-        [StructLayout(LayoutKind.Sequential)]
-        struct FileInfoNative {
-            public uint Attributes, CreateLow, CreateHigh, AccessLow, AccessHigh,
-                WriteLow, WriteHigh, Serial, High, Low, Links, IndexHigh, IndexLow;
-        }
-        [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
-        static extern SafeFileHandle CreateFileW(string file, uint access, int share,
-            IntPtr security, int creation, uint flags, IntPtr template);
-        [DllImport("kernel32.dll")]
-        static extern bool GetFileInformationByHandleEx(SafeFileHandle handle, int kind, out TagInfo tag, int size);
-        [DllImport("kernel32.dll")]
-        static extern bool GetFileInformationByHandle(SafeFileHandle handle, out FileInfoNative info);
-        [DllImport("kernel32.dll", CharSet=CharSet.Unicode, ExactSpelling=true, SetLastError=true)]
-        static extern uint GetFinalPathNameByHandleW(SafeFileHandle file, StringBuilder path, uint size, uint flags);
-
-        // Inspect the same object that will supply or receive bytes. Request the
-        // normalized DOS name, never FILE_NAME_OPENED (which can hide redirects).
-        static FileInfoNative Verify(SafeFileHandle file, string expected, bool directory, bool cloud) {
-            FileInfoNative info;
-            if (file.IsInvalid || !GetFileInformationByHandle(file,out info) ||
-                ((info.Attributes & (uint)FileAttributes.Directory)!=0)!=directory ||
-                (!directory && info.Links!=1)) throw new Problem("Unsafe");
-            if ((info.Attributes & (uint)FileAttributes.ReparsePoint)!=0) {
-                TagInfo tag;
-                if (!cloud || !GetFileInformationByHandleEx(file,9,out tag,8) ||
-                    (tag.Tag & 0xFFFF0FFFu)!=0x9000001Au) throw new Problem("Unsafe");
-            }
-            var path=new StringBuilder(512);
-            uint n=GetFinalPathNameByHandleW(file,path,(uint)path.Capacity,0);
-            if (n==0 || n>=path.Capacity || !String.Equals(path.ToString(),@"\\?\"+Path.GetFullPath(expected),Ignore))
-                throw new Problem("Unsafe");
-            return info;
+        public RetirementQueue(string[] retained) {
+            active=new HashSet<string>(retained,StringComparer.OrdinalIgnoreCase);
         }
 
-        // Hold the parent without delete sharing during staging and publication.
-        // Refuse junctions, including an unexpected change since the tree walk.
-        public static SafeFileHandle PinFolder(string path,bool cloud) {
-            if (!Windows) return null;
-            var h=CreateFileW(path,0x80,3,IntPtr.Zero,3,0x02200000,IntPtr.Zero);
-            try { Verify(h,path,true,cloud); return h; }
-            catch { h.Dispose(); throw; }
-        }
-
-        static FileStream OpenChecked(string path,bool create,bool cloud,bool picture) {
-            var stream=create
-                ? new FileStream(path,FileMode.CreateNew,FileAccess.ReadWrite,FileShare.None)
-                : new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read,65536,FileOptions.SequentialScan);
-            try {
-                if (Windows) {
-                    var info=Verify(stream.SafeFileHandle,path,false,cloud);
-                    if (picture && (info.Attributes & 0x441006u)!=0) throw new Problem("Unsafe");
-                }
-                return stream;
-            } catch { stream.Dispose(); throw; }
-        }
-
-        public static FileStream OpenPrivate(string path,bool create) {
-            path=Canonical(path);
-            CheckPrivateFile(path);
-            return OpenChecked(path,create,false,false);
-        }
-
-        public static byte[] ReadPrivate(string path,int limit) {
-            using (var input=OpenPrivate(path,false)) {
-                if (input.Length>limit) throw new Problem("Limit");
-                byte[] data=new byte[(int)input.Length];
-                int pos=0;
-                while (pos<data.Length) {
-                    int n=input.Read(data,pos,data.Length-pos);
-                    if (n==0) throw new EndOfStreamException();
-                    pos+=n;
-                }
-                return data;
-            }
-        }
-
-        internal static FileStream OpenPicture(string path) {
-            return OpenChecked(path,false,false,true);
-        }
-
-
-        [DllImport("kernel32.dll")] static extern ulong GetTickCount64();
-        [DllImport("kernel32.dll")] static extern bool QueryUnbiasedInterruptTime(out ulong ticks);
-        public static long SleepMillis() {
-            ulong awake;
-            if (!Windows || !QueryUnbiasedInterruptTime(out awake)) return 0;
-            return (long)GetTickCount64() - (long)(awake/10000);
-        }
-
-        // Cloud Files placeholders are reparse points, too. Permit only the
-        // Windows cloud tag family on the explicitly chosen destination.
-        static bool Cloud(string path) {
-            if (!Windows) return false;
-            using (SafeFileHandle h=CreateFileW(path,0,7,IntPtr.Zero,3,0x02200000,IntPtr.Zero)) {
-                TagInfo t;
-                return !h.IsInvalid && GetFileInformationByHandleEx(h,9,out t,8)
-                    && (t.Tag & 0xFFFF0FFFu)==0x9000001Au;
-            }
-        }
-        static bool Check(string path, bool cloud, bool directory, bool optional) {
-            FileAttributes a;
-            try { a=File.GetAttributes(path); }
-            catch (FileNotFoundException) { if (optional) return false; throw; }
-            catch (DirectoryNotFoundException) { if (optional) return false; throw; }
-            if ((a & FileAttributes.ReparsePoint)!=0 && !(cloud && Cloud(path))) throw new Problem("Unsafe");
-            if (((a & FileAttributes.Directory)!=0)!=directory) throw new Problem("Unsafe");
-            return true;
-        }
-        static string Canonical(string path) {
-            if (String.IsNullOrWhiteSpace(path) || !Path.IsPathRooted(path)) throw new Problem("Paths");
-            if (Windows) {
-                if (path.Length<4 || !((path[0]>='A' && path[0]<='Z') || (path[0]>='a' && path[0]<='z')) || path[1]!=':' || path[2]!='\\' || path.IndexOf(':',2)>=0 ||
-                    path.Contains("/") || new DriveInfo(path.Substring(0,3)).DriveType!=DriveType.Fixed)
-                    throw new Problem("Unsafe");
-                foreach (string piece in path.Substring(3).TrimEnd('\\').Split('\\')) SafeLeaf(piece);
-            }
-            foreach (char c in path)
-                if (Char.IsControl(c) || (c>=0x202A && c<=0x202E) || (c>=0x2066 && c<=0x2069))
-                    throw new Problem("Unsafe");
-            string full=Path.GetFullPath(path);
-            if (full.Length<=Path.GetPathRoot(full).Length) throw new Problem("Unsafe");
-            return full.TrimEnd(Path.DirectorySeparatorChar);
-        }
-        static bool Tree(string path, bool cloud, bool create) {
-            var parts=new Stack<string>();
-            for (var d=new DirectoryInfo(path); d.Parent!=null; d=d.Parent) parts.Push(d.FullName);
-            while (parts.Count>0) {
-                string part=parts.Pop();
-                if (!Check(part,cloud,true,true)) {
-                    if (!create) return false;
-                    Directory.CreateDirectory(part);
-                    Check(part,cloud,true,false);
-                }
-            }
-            return true;
-        }
-        // Both folder dialogs must validate typed paths before any existence
-        // probe. An unchecked UNC path can trigger a Windows network login.
-        public static string PickerStart(string path, bool destination) {
-            try {
-                string full=Canonical(path);
-                return Tree(full,destination,false) ? full : "";
-            } catch (Exception) { return ""; }
-        }
-        public static long[] ReadPort(string path,long after,int maxAge) {
-            string full=Canonical(path);
-            if (!Tree(Path.GetDirectoryName(full),false,false)) throw new DirectoryNotFoundException();
-            Check(full,false,false,false);
-            long stamp=File.GetLastWriteTimeUtc(full).Ticks;
-            using (var input=OpenChecked(full,false,false,false)) {
-                if (Windows) {
-                    FileInfoNative info;
-                    if (!GetFileInformationByHandle(input.SafeFileHandle,out info) ||
-                        DateTime.FromFileTimeUtc(((long)info.WriteHigh<<32)|info.WriteLow).Ticks!=stamp) return null;
-                }
-                if (input.Length<4 || input.Length>7) throw new Problem("Format");
-                int value=0, digits=0, next;
-                while ((next=input.ReadByte())>=48 && next<=57) {
-                    if (++digits>5 || (value==0 && next==48)) throw new Problem("Format");
-                    value=value*10+next-48;
-                }
-                if (next==13) { next=input.ReadByte(); if (next!=10) throw new Problem("Format"); }
-                if ((next!=-1 && next!=10) || input.ReadByte()!=-1 || value<1024 || value>65535)
-                    throw new Problem("Format");
-                long now=DateTime.UtcNow.Ticks;
-                if (stamp!=File.GetLastWriteTimeUtc(full).Ticks || stamp<=after || stamp>now ||
-                    maxAge<15 || maxAge>3600 || now-stamp>=TimeSpan.FromSeconds(maxAge).Ticks) return null;
-                return new long[]{value,stamp+TimeSpan.FromSeconds(maxAge).Ticks};
-            }
-        }
-        public static string PrepareBuildRoot(string path) {
-            string root=Canonical(path);
-            Tree(root,false,true);
-            return root;
-        }
-        public static void CheckPrivateFile(string path) {
-            if (!Tree(Canonical(Path.GetDirectoryName(path)),false,false)) throw new Problem("Paths");
-            Check(path,false,false,true);
-        }
-        static bool Overlap(string a,string b) {
-            string x=a+Path.DirectorySeparatorChar, y=b+Path.DirectorySeparatorChar;
-            return x.StartsWith(y,Ignore) || y.StartsWith(x,Ignore);
-        }
-        public static string[] Validate(string roaming,string local,string folder,string privateRoot) {
-            string c=Canonical(roaming), d=Canonical(local), f=Canonical(folder);
-            string t=Path.Combine(f,"qBittorrent");
-            if (Overlap(f,c) || Overlap(f,d) || Overlap(f,Canonical(privateRoot))) throw new Problem("Unsafe");
-            if (String.Equals(Path.GetFileName(f),"qBittorrent",Ignore)) throw new Problem("Parent");
-            if (Overlap(t,c) || Overlap(t,d)) throw new Problem("Unsafe");
-            if (!Tree(c,false,false)) throw new Problem("Roaming");
-            if (!Tree(d,false,false)) throw new Problem("Local");
-            if (!Tree(f,true,false)) throw new Problem("Drive");
-            Tree(t,true,false);
-            if (!Check(Path.Combine(c,"qBittorrent.ini"),false,false,true)) throw new Problem("Paths");
-            return new string[]{c,d,f};
-        }
-        public static string DetectDrive(string home) {
-            string found="";
-            string root=Path.Combine(Canonical(home),"Proton Drive");
-            if (!Tree(root,true,false)) return "";
-            var dirs=new List<string>(); dirs.Add(root);
-            foreach (string child in Directory.EnumerateDirectories(root)) {
-                if (dirs.Count>64) return "";
-                dirs.Add(child);
-            }
-            foreach (string dir in dirs) {
-                string candidate=Path.Combine(dir,"My files");
-                if (Tree(candidate,true,false)) {
-                    if (found.Length>0) return "";
-                    found=candidate;
-                }
-            }
-            return found;
-        }
-
-        // Recovery is an overlay of one verified selection, never a mirror.
-        // The file list comes from the local DPAPI ledger, not from Drive.
-        bool recovery, rollingBack;
-        int group, selection;
-        string liveConfig, liveData, safety;
-        readonly List<Item> applied=new List<Item>();
-        public int ReplaceCount, CreateCount, Groups;
-        public string RecoveryId;
-        bool committed;
-        static void ClientClosed() {
-            var clients=System.Diagnostics.Process.GetProcessesByName("qbittorrent");
-            foreach (var p in clients) p.Dispose();
-            if (clients.Length!=0) throw new Problem("ClientOpen");
-        }
-        void CheckClosed() {
-            ClientClosed();
-            if ((selection&2)==0) return;
-            string db=Path.Combine(liveData,"torrents.db");
-            if (Tree(liveData,false,false)) {
-                bool exists=Check(db,false,false,true);
-                if (exists && database==null) throw new Problem("Storage");
-                foreach (string suffix in new string[]{"-wal","-shm","-journal"})
-                    if (Check(db+suffix,false,false,true)) throw new Problem("Database");
-            }
-            CheckDatabase();
-        }
-        static void SafeLeaf(string leaf) {
-            if (leaf.EndsWith(" ") || leaf.EndsWith(".") || leaf.Contains(":") ||
-                leaf.Contains("\\") || leaf.Contains("/") || leaf.Length==0 ||
-                System.Text.RegularExpressions.Regex.IsMatch(leaf,@"(?i)^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)|~[0-9]+(\.|$)"))
-                throw new Problem("Unsafe");
-            foreach (char c in leaf) if (Char.IsControl(c) || (c>=0x202A && c<=0x202E) ||
-                (c>=0x2066 && c<=0x2069)) throw new Problem("Unsafe");
-        }
-        static void ParseLedger(string prior,Dictionary<string,string> map) {
-            if (prior==null || prior.Length>12900000) throw new Problem("Profile");
-            foreach (string entry in prior.Split(new char[]{'\n'},StringSplitOptions.RemoveEmptyEntries)) {
-                if (entry.Length!=128 || map.ContainsKey(entry.Substring(0,64))) throw new Problem("Profile");
-                foreach (char c in entry) if (!(c>='0' && c<='9' || c>='A' && c<='F')) throw new Problem("Profile");
-                map.Add(entry.Substring(0,64),entry.Substring(64));
-            }
-        }
-        void LoadLedger(string prior) { ParseLedger(prior,previous); }
-        static string Ledger(Dictionary<string,string> map) {
-            var result=new StringBuilder();
-            foreach (var pair in map) result.Append(pair.Key).Append(pair.Value).Append('\n');
-            return result.ToString();
-        }
-        // The protected write-ahead record names only expected hashes. Resolve
-        // it from the destination, never from a possibly changed live profile.
-        public void Reconcile(string folder,int mask,string active,string known,string pending) {
-            reconciling=recovery=true;
-            selection=mask;
-            target=Path.Combine(Canonical(folder),"qBittorrent");
-            if (!Tree(target,true,false)) {
-                if (active.Length!=0 || known.Length!=0) throw new Problem("Drive");
-                Manifest=Known="";
+        public void Add(string id,string hash,bool deferred) {
+            if (String.IsNullOrEmpty(id) || !CopyJob.ValidArchiveName(id) || hash==null ||
+                !Regex.IsMatch(hash,@"\A[0-9A-F]{64}\z") || active.Contains(id)) throw new Problem("Profile");
+            string prior;
+            if (seen.TryGetValue(id,out prior)) {
+                if (prior!=hash) throw new Problem("Profile");
                 return;
             }
-            config=Path.Combine(target,Relative(false)); data=Path.Combine(target,Relative(true));
-            LoadLedger(pending);
-            var current=new Dictionary<string,string>();
-            var other=new Dictionary<string,string>();
-            ParseLedger(active,current);
-            ParseLedger(known,other);
-            Scan(mask);
-            foreach (var f in items) {
-                if (Digest(f.Source,true,null)!=f.Digest) continue;
-                if (current.ContainsKey(f.Key)) current[f.Key]=f.Digest;
-                else other[f.Key]=f.Digest;
+            seen.Add(id,hash);
+            queue.Add(new RetiredArchive(id,hash,deferred));
+            if (deferred) Deferred++;
+            if (queue.Count>Capacity) {
+                // Relinquish cleanup of the oldest online-only file first.
+                // No file is touched. The UI reports the number left for manual review.
+                int index=queue.FindIndex(item=>item.Deferred);
+                if (index<0) index=0;
+                if (queue[index].Deferred) Deferred--;
+                queue.RemoveAt(index);
+                Released++;
             }
-            Manifest=Ledger(current);
-            Known=Ledger(other);
-            Array.Clear(buffer,0,buffer.Length);
-        }
-        public void Preview(string roaming,string local,string folder,string privateRoot,
-                int mask,int selected,string ledger) {
-            if (recovery || items.Count!=0 || selected<1 || mask<1 || mask>31 || (selected&mask)!=selected)
-                throw new Problem("Selection");
-            recovery=true; selection=selected;
-            ClientClosed();
-            LoadLedger(ledger);
-            if (previous.Count==0) throw new Problem("NoRecord");
-            liveConfig=Canonical(roaming); liveData=Canonical(local);
-            string drive=Canonical(folder), root=Canonical(privateRoot);
-            if (Overlap(liveConfig,liveData) || Overlap(drive,root) || Overlap(drive,liveConfig) ||
-                Overlap(drive,liveData) || Overlap(root,liveConfig) || Overlap(root,liveData)) throw new Problem("Unsafe");
-            Tree(liveData,false,false); Tree(liveConfig,false,false);
-            if (!Tree(root,false,false)) throw new Problem("Paths");
-            target=Path.Combine(drive,"qBittorrent");
-            config=Path.Combine(target,Relative(false)); data=Path.Combine(target,Relative(true));
-            if (!Tree(target,true,false)) throw new Problem("Drive");
-            Tree(config,true,false); Tree(data,true,false);
-            bus["Progress"]="Reading the protected file list";
-            Scan(mask);
-            if (keys.Count!=previous.Count) throw new Problem("Missing");
-            if (Count==0 || Groups!=selection) throw new Problem("NoFiles");
-            int i=0;
-            foreach (var f in items) {
-                Progress("Checking recovery",i++);
-                if (Digest(f.Source,true,null)!=f.Digest) throw new Problem("Damaged");
-                f.Before=LiveDigest(f.Dest);
-                if (f.Before==null) { CreateCount++; Differences.Add("Add   "+f.RelativePath); }
-                else if (f.Before!=f.Digest) { ReplaceCount++; Differences.Add("Replace   "+f.RelativePath); }
-            }
-            CheckClosed();
-            RecoveryId=DateTime.UtcNow.ToString("yyyyMMdd-HHmmss",System.Globalization.CultureInfo.InvariantCulture)
-                +"-"+Guid.NewGuid().ToString("N").Substring(0,8);
-            safety=Path.Combine(root,"Recovery",RecoveryId);
-        }
-        string LiveDigest(string path) {
-            if (!Tree(Path.GetDirectoryName(path),false,false) || !Check(path,false,false,true)) return null;
-            return Digest(path,false,null);
-        }
-        void Prepare(Item f) {
-            if (Digest(f.Source,true,null)!=f.Digest || LiveDigest(f.Dest)!=f.Before)
-                throw new Problem("Review");
-            if (f.Before==null || f.Before==f.Digest) return;
-            f.Back=Path.Combine(safety,f.RelativePath);
-            Tree(Path.GetDirectoryName(f.Back),false,true);
-            using (var output=OpenChecked(f.Back,true,false,false)) {
-                if (Digest(f.Dest,false,output)!=f.Before) throw new Problem("Review");
-                output.Flush(true);
-            }
-            if (LiveDigest(f.Back)!=f.Before) throw new Problem("Verify");
-        }
-        void Publish(Item f,bool undo) {
-            string parent=Path.GetDirectoryName(f.Dest);
-            Tree(parent,false,true);
-            using (PinFolder(parent,false)) {
-                string tmp=Path.Combine(parent,".portsync-"+Guid.NewGuid().ToString("N")+".tmp");
-                string expected=undo ? f.Before : f.Digest;
-                string original=undo ? f.Digest : f.Before;
-                bool mine=false;
-                try {
-                    using (var output=OpenChecked(tmp,true,false,false)) {
-                        mine=true;
-                        if (Digest(undo?f.Back:f.Source,!undo,output)!=expected) throw new Problem("Review");
-                        output.Flush(true);
-                    }
-                    if (LiveDigest(tmp)!=expected || LiveDigest(f.Dest)!=original) throw new Problem("Review");
-                    Cancel();
-                    ClientClosed();
-                    if (original==null) File.Move(tmp,f.Dest);
-                    else File.Replace(tmp,f.Dest,null);
-                    mine=false;
-                    if (!undo) applied.Add(f);
-                    if (LiveDigest(f.Dest)!=expected) throw new Problem("Verify");
-                } finally { if (mine && File.Exists(tmp)) File.Delete(tmp); }
-            }
-        }
-        bool Rollback() {
-            rollingBack=true;
-            bool ok=true;
-            for (int i=applied.Count-1;i>=0;i--) {
-                Item f=applied[i];
-                try {
-                    ClientClosed();
-                    if (LiveDigest(f.Dest)!=f.Digest) { ok=false; continue; }
-                    if (f.Before==null) {
-                        using (PinFolder(Path.GetDirectoryName(f.Dest),false)) {
-                            if (LiveDigest(f.Dest)!=f.Digest) { ok=false; continue; }
-                            File.Delete(f.Dest);
-                        }
-                    }
-                    else Publish(f,true);
-                } catch (Exception) { ok=false; }
-            }
-            return ok;
-        }
-        public void Restore() {
-            if (committed || safety==null || !recovery || Count==0) throw new Problem("Review");
-            committed=true;
-            try {
-                CheckClosed();
-                if (Tree(safety,false,false)) throw new Problem("Unsafe");
-                int i=0;
-                foreach (var f in items) { Progress("Securing originals",i++); Prepare(f); }
-                CheckClosed();
-                i=0;
-                foreach (var f in items) {
-                    Cancel();
-                    Progress("Restoring",i++);
-                    if (f.Before!=f.Digest) {
-                        if (f.Before!=null && LiveDigest(f.Back)!=f.Before) throw new Problem("Verify");
-                        Publish(f,false);
-                        Changed++;
-                    }
-                }
-                i=0;
-                foreach (var f in items) {
-                    Progress("Checking restored files",i++);
-                    if (LiveDigest(f.Dest)!=f.Digest) throw new Problem("Verify");
-                }
-                CheckClosed();
-            } catch (Exception) {
-                if (applied.Count!=0) throw new Problem(Rollback() ? "Reverted" : "Partial");
-                throw;
-            } finally { Array.Clear(buffer,0,buffer.Length); }
         }
 
-        class Item {
-            public string Source, Dest, Key, Digest, Before, Back, RelativePath;
-            public long Size, Stamp;
-        }
-        void Cancel() {
-            if (!rollingBack && (stop.WaitOne(0) || Object.Equals(bus["Cancel"],true))) throw new Problem("Cancelled");
-        }
-        static string Hex(byte[] hash) { return BitConverter.ToString(hash).Replace("-",""); }
-        static string Key(string relative) {
-            using (var h=SHA256.Create()) return Hex(h.ComputeHash(Encoding.UTF8.GetBytes(relative.ToUpperInvariant())));
-        }
-        void Add(string source,string relative) {
-            Cancel();
-            string key=Key(relative);
-            if (recovery && !previous.ContainsKey(key)) return;
-            if (!keys.Add(key)) throw new Problem("Unsafe");
-            if (recovery && (selection&group)==0) return;
-            Check(source,recovery,false,false);
-            var file=new FileInfo(source);
-            if (file.Length>MaxFile || items.Count>=100000 || (total+=file.Length)>16L*1024*1024*1024)
-                throw new Problem("Limit");
-            if (file.Length==0 && (file.Name.Equals("qBittorrent.ini",Ignore) ||
-                file.Extension.Equals(".fastresume",Ignore) || file.Extension.Equals(".torrent",Ignore)
-                || file.Name.Equals("torrents.db",Ignore))) throw new Problem("Empty");
-            string dest=Path.Combine(target,relative);
-            if (!recovery) Groups|=group;
-            if (recovery && !reconciling) {
-                bool isLocal=source.StartsWith(data+Path.DirectorySeparatorChar,Ignore);
-                string part=source.Substring((isLocal ? data : config).Length+1);
-                dest=Canonical(Path.Combine(isLocal?liveData:liveConfig,part));
-                Groups|=group;
-            }
-            items.Add(new Item { Source=source, Dest=dest, Key=key, RelativePath=relative,
-                Digest=recovery ? previous[key] : null,
-                Size=file.Length, Stamp=file.LastWriteTimeUtc.Ticks });
-        }
-        static string Relative(bool local) {
-            return Path.Combine("AppData",local?"Local":"Roaming","qBittorrent");
-        }
-        void Files(bool local,string sub,string[] extensions,int depth) {
-            string dir=Path.Combine(local?data:config,sub);
-            if (!Tree(dir,recovery,false)) return;
-            foreach (string name in Directory.EnumerateFileSystemEntries(dir)) {
-                Cancel();
-                if (++visited>120000) throw new Problem("Limit");
-                var a=File.GetAttributes(name);
-                if ((a & FileAttributes.ReparsePoint)!=0 && !(recovery && Cloud(name))) throw new Problem("Unsafe");
-                string leaf=Path.GetFileName(name);
-                SafeLeaf(leaf);
-                if ((a & FileAttributes.Directory)!=0) {
-                    if (depth>0 && !leaf.Equals("__pycache__",Ignore))
-                        Files(local,Path.Combine(sub,leaf),extensions,depth-1);
-                    continue;
-                }
-                string ext=Path.GetExtension(name);
-                foreach (string allowed in extensions) {
-                    if (!allowed.Equals(ext,Ignore)) continue;
-                    if (ext.Equals(".torrent",Ignore)) Torrents++;
-                    if (ext.Equals(".fastresume",Ignore)) Resume++;
-                    Add(name,Path.Combine(Relative(local),sub,leaf));
-                    break;
-                }
-            }
-        }
-        void CheckDatabase() {
-            if (database==null) return;
-            foreach (string suffix in new string[]{"-wal","-shm","-journal"})
-                if (Check(database+suffix,false,false,true)) throw new Problem("Database");
-            var clients=System.Diagnostics.Process.GetProcessesByName("qbittorrent");
-            foreach (var process in clients) process.Dispose();
-            if (clients.Length!=0) throw new Problem("Database");
-        }
-        void Scan(int mask) {
-            group=1;
-            if ((mask&1)!=0) {
-                foreach (string leaf in new string[]{"qBittorrent.ini","qBittorrent-data.ini","categories.json",
-                    "tags.json","watched_folders.json","watched_folders.ini","qBittorrent.conf"}) {
-                    string path=Path.Combine(config,leaf);
-                    if (Check(path,recovery,false,true)) Add(path,Path.Combine(Relative(false),leaf));
-                }
-            }
-            group=2;
-            if ((mask&2)!=0) {
-                Files(true,"BT_backup",new string[]{".torrent",".fastresume"},0);
-                string db=Path.Combine(data,"torrents.db");
-                if (Check(db,recovery,false,true)) {
-                    if (!reconciling && (!recovery || ((selection&2)!=0 && previous.ContainsKey(Key(Path.Combine(Relative(true),"torrents.db")))))) {
-                        database=db;
-                        CheckDatabase();
-                    }
-                    Add(db,Path.Combine(Relative(true),"torrents.db"));
-                }
-                // A new profile may have no torrents. The count-drop guard below
-                // still protects a populated profile that unexpectedly becomes empty.
-            }
-            group=4;
-            if ((mask&4)!=0) {
-                Files(false,"rss",new string[]{".json",".ini",".xml"},4);
-                Files(true,"rss",new string[]{".json",".ini",".xml"},4);
-            }
-            group=8;
-            if ((mask&8)!=0) Files(true,"nova3",new string[]{".py",".json",".ini"},4);
-            group=16;
-            if ((mask&16)!=0) Files(true,"GeoDB",new string[]{".mmdb"},0);
-            if (!recovery && items.Count==0) throw new Problem("Empty");
-        }
-        // All reads are bounded. FileShare.Read rejects an app still writing.
-        string Digest(string path, bool destination, Stream output) {
-            Cancel();
-            if (!Tree(Path.GetDirectoryName(path),destination,false)) {
-                if (destination) return null;
-                throw new Problem("Paths");
-            }
-            if (!Check(path,destination,false,destination)) return null;
-            using (var input=OpenChecked(path,false,destination,false))
-            using (var hash=SHA256.Create()) {
-                if (input.Length>MaxFile) throw new Problem("Limit");
-                int n;
-                while ((n=input.Read(buffer,0,buffer.Length))!=0) {
-                    Cancel();
-                    hash.TransformBlock(buffer,0,n,null,0);
-                    if (output!=null) output.Write(buffer,0,n);
-                }
-                hash.TransformFinalBlock(buffer,0,0);
-                return Hex(hash.Hash);
-            }
-        }
-        readonly byte[] buffer=new byte[65536];
-        void Write(Item f) {
-            string parent=Path.GetDirectoryName(f.Dest);
-            Tree(parent,true,true);
-            using (PinFolder(parent,true)) {
-                string tmp=Path.Combine(parent,".portsync-"+Guid.NewGuid().ToString("N")+".tmp");
-                using (var output=OpenChecked(tmp,true,true,false)) {
+        public RetirementQueue Retry(Action<string,string> verifyAndRemove) {
+            var pending=new RetirementQueue(new string[0]);
+            bool stopped=false;
+            foreach (var entry in queue) {
+                bool deferred=entry.Deferred;
+                if (!stopped) {
                     try {
-                        if (Digest(f.Source,false,output)!=f.Digest) throw new Problem("Changing");
-                        output.Flush(true);
-                    } catch { output.Dispose(); File.Delete(tmp); throw; }
+                        verifyAndRemove(entry.Id,entry.Hash);
+                        continue;
+                    } catch (Problem problem) {
+                        stopped=problem.Code=="Cancelled";
+                        if (!stopped) deferred=problem.Code=="Offline";
+                    } catch (IOException error) {
+                        // Windows ERROR_CLOUD_FILE_PROVIDER_NOT_RUNNING and
+                        // ERROR_FILE_OFFLINE. Keep both out of the error badge.
+                        int code=error.HResult & 65535;
+                        deferred=code==362 || code==4350;
+                        if (!deferred) PortSyncLocal.Diagnostics.Record(PortSyncLocal.Stage.Cleanup,error);
+                    } catch (UnauthorizedAccessException error) {
+                        deferred=false;
+                        PortSyncLocal.Diagnostics.Record(PortSyncLocal.Stage.Cleanup,error);
+                    }
                 }
-                try {
-                    if (Digest(tmp,true,null)!=f.Digest) throw new Problem("Verify");
-                    if (Digest(f.Dest,true,null)!=f.Before) throw new Problem("Conflict");
-                    Cancel();
-                    // Publish each complete file at a stable path. Never delete and
-                    // recreate a destination as a fallback on unsupported providers.
-                    if (f.Before==null) File.Move(tmp,f.Dest);
-                    else File.Replace(tmp,f.Dest,null);
-                    Changed++;
-                } finally { if (File.Exists(tmp)) File.Delete(tmp); }
-                if (Digest(f.Dest,true,null)!=f.Digest) throw new Problem("Verify");
+                pending.Add(entry.Id,entry.Hash,deferred);
             }
+            return pending;
         }
-        bool SetIcon() {
-            // Use the icon embedded in the installed client. Never execute it,
-            // link to a network icon, or overwrite an existing customization.
-            if (!Windows) return false;
-            string exe=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),"qBittorrent","qbittorrent.exe");
-            if (!File.Exists(exe)) return false;
-            Tree(target,true,true);
-            using (PinFolder(target,true)) {
-                string ini=Path.Combine(target,"desktop.ini");
-                const string spec="[.ShellClassInfo]\r\nIconResource=%ProgramFiles%\\qBittorrent\\qbittorrent.exe,0\r\n";
-                if (Check(ini,true,false,true)) {
-                    using (var file=OpenChecked(ini,false,true,false))
-                    using (var reader=new StreamReader(file))
-                        if (file.Length>1024 || reader.ReadToEnd()!=spec) return false;
-                } else {
-                    using (var file=OpenChecked(ini,true,true,false))
-                    using (var writer=new StreamWriter(file,Encoding.Unicode)) writer.Write(spec);
-                    File.SetAttributes(ini,FileAttributes.Hidden|FileAttributes.System);
-                }
-                if ((File.GetAttributes(target)&FileAttributes.ReadOnly)==0)
-                    File.SetAttributes(target,File.GetAttributes(target)|FileAttributes.ReadOnly);
-                return true;
+
+        public static int Keep(long[] newestFirst,int count,long budget) {
+            if (count<1 || count>30 || budget<0) throw new Problem("Profile");
+            long remaining=budget;
+            int keep=0;
+            foreach (long bytes in newestFirst) {
+                if (bytes<=0) throw new Problem("Profile");
+                if (keep==count || (budget!=0 && bytes>remaining)) break;
+                if (budget!=0) remaining-=bytes;
+                keep++;
             }
-        }
-        void Progress(string phase,int index) {
-            if (index%16==0 || index==items.Count) bus["Progress"]=phase+"  /  "+index+" of "+items.Count;
-        }
-        public void PlanCopy(string roaming,string local,string folder,string privateRoot,int mask,
-                string prior,string known,int torrentCount,int resumeCount,bool repair,string approval) {
-            string[] paths=Validate(roaming,local,folder,privateRoot);
-            config=paths[0]; data=paths[1]; target=Path.Combine(paths[2],"qBittorrent");
-            if (mask<1 || mask>31) throw new Problem("Empty");
-            copyMask=mask;
-            LoadLedger(prior);
-            LoadLedger(known);
-            bus["Progress"]="Checking source health";
-            Scan(mask);
-            bool drop=(mask&2)!=0 && (Torrents*4<torrentCount*3 || Resume*4<resumeCount*3);
-            bool conflict=false;
-            if (drop) Differences.Add("Torrents "+torrentCount+" to "+Torrents+"   /   Resume files "+resumeCount+" to "+Resume);
-            int i=0;
-            var pending=new StringBuilder();
-            foreach (var f in items) {
-                Progress("Comparing",i++);
-                f.Digest=Digest(f.Source,false,null);
-                f.Before=Digest(f.Dest,true,null);
-                string old;
-                previous.TryGetValue(f.Key,out old);
-                previous.Remove(f.Key);
-                if (f.Before==f.Digest) continue;
-                bool unexpected=f.Before!=null && old!=f.Before;
-                conflict|=unexpected;
-                pending.Append(f.Key).Append(f.Digest).Append('\n');
-                Differences.Add((unexpected?"Conflict   ":f.Before==null?"Add   ":"Update   ")+f.RelativePath);
-            }
-            CheckDatabase();
-            // Excluded keys are for conflict detection only. They must never
-            // reappear in recovery unless selected and verified in a full run.
-            if (previous.Count+items.Count>100000) throw new Problem("Limit");
-            Known=Ledger(previous);
-            Pending=pending.ToString();
-            if (conflict || drop || repair) {
-                var identity=new List<string>();
-                foreach (var f in items) identity.Add(f.Key+f.Digest+(f.Before??"-"));
-                identity.Sort(StringComparer.Ordinal);
-                using (var hash=SHA256.Create())
-                    ReviewId=Hex(hash.ComputeHash(Encoding.ASCII.GetBytes(String.Join("\n",identity.ToArray()))));
-                if (!repair || ReviewId!=approval)
-                    throw new Problem(conflict?"Conflict":drop?"Drop":"Review");
-            }
-        }
-        public void CommitCopy() {
-            if (Pending==null || committed) throw new Problem("Review");
-            committed=true;
-            int mask=copyMask;
-            int i=0;
-            var next=new StringBuilder();
-            foreach (var f in items) {
-                Cancel();
-                Progress("Verifying",i++);
-                if (f.Digest!=f.Before) Write(f);
-                next.Append(f.Key).Append(f.Digest).Append('\n');
-            }
-            foreach (var f in items) {
-                Cancel();
-                var info=new FileInfo(f.Source);
-                if (!info.Exists || info.Length!=f.Size || info.LastWriteTimeUtc.Ticks!=f.Stamp) throw new Problem("Changing");
-            }
-            // A new or removed torrent during a long pass invalidates the result.
-            var end=new CopyJob(stop,bus);
-            end.config=config; end.data=data; end.target=target;
-            end.Scan(mask);
-            if (!keys.SetEquals(end.keys)) throw new Problem("Changing");
-            CheckDatabase();
-            Progress("Verified",i);
-            Manifest=next.ToString();
-            try { Icon=SetIcon(); } catch (Exception) { Icon=false; }
-            Array.Clear(buffer,0,buffer.Length);
+            if (keep==0) throw new Problem("Budget");
+            return keep;
         }
     }
-}
 
-namespace PortSyncDesktop {
-    public static class Pictures {
-        // Restrict discovery to one explicitly selected folder. Never use a
-        // shell preview, URL, file association, embedded thumbnail or SVG.
-        public static bool Local(string path,bool file) {
-            if (String.IsNullOrEmpty(path) || path.Length>248 || !Regex.IsMatch(path,@"\A[A-Za-z]:\\") ||
-                path.IndexOfAny(new char[]{'\0','/','\r','\n','*','?','|','<' ,'>','"'})>=0 ||
-                path.IndexOf(':',2)>=0 || path.Length<=3) return false;
-            try {
-                if (Path.GetFullPath(path)!=path || new DriveInfo(path.Substring(0,3)).DriveType!=DriveType.Fixed) return false;
-                string parent=path.Substring(0,3);
-                foreach(string part in path.Substring(3).Split('\\')) {
-                    if (part.Length==0 || part.EndsWith(".") || part.EndsWith(" ") ||
-                        Regex.IsMatch(part,@"(?i)\A(?:CON|PRN|AUX|NUL|COM\d|LPT\d)(?:\.|\z)")) return false;
-                    parent=Path.Combine(parent,part);
-                    var attr=File.GetAttributes(parent);
-                    if ((attr & (FileAttributes.ReparsePoint|FileAttributes.Offline|FileAttributes.System|
-                        FileAttributes.Hidden|(FileAttributes)0x440000))!=0) return false;
-                    if (((attr&FileAttributes.Directory)!=0)==(file && parent==path)) return false;
-                }
-                return true;
-            } catch { return false; }
-        }
-        static bool Picture(string path) { return Regex.IsMatch(path,@"(?i)\.(png|jpe?g)\z"); }
-        public static string[] List(string folder) {
-            if (!Local(folder,false)) throw new IOException();
-            List<string> files=new List<string>();
-            int seen=0;
-            foreach(string path in Directory.EnumerateFiles(folder)) {
-                if (++seen>256) break;
-                if (Picture(path) && Local(path,true)) files.Add(path);
-            }
-            files.Sort(StringComparer.OrdinalIgnoreCase);
-            return files.ToArray();
-        }
-        static int Word(byte[] b,int i) { return b[i]*256+b[i+1]; }
-        public static int[] Bounds(byte[] b) {
-            if (b==null || b.Length<32 || b.Length>8388608) throw new InvalidDataException();
-            int w=0,h=0;
-            if (BitConverter.ToString(b,0,16)=="89-50-4E-47-0D-0A-1A-0A-00-00-00-0D-49-48-44-52" &&
-                Word(b,16)==0 && Word(b,20)==0 && b[24]<=8) {
-                w=Word(b,18); h=Word(b,22);
-            } else if (Word(b,0)==0xffd8) {
-                for(int i=2; i+9<b.Length && i<262144;) {
-                    if (b[i++]!=255) break;
-                    int tag=b[i++];
-                    if (tag==255) { i--; continue; }
-                    int len=Word(b,i);
-                    if (len<2 || i+len>b.Length || tag==0xda || tag==0xd9) break;
-                    if (tag==192 || tag==194) {
-                        if (len<8 || b[i+2]!=8) break;
-                        h=Word(b,i+3); w=Word(b,i+5); break;
-                    }
-                    i+=len;
-                }
-            }
-            if (w<1 || h<1 || w>8192 || h>8192 || (long)w*h>20000000) throw new InvalidDataException();
-            return new int[]{w,h};
-        }
-        public static byte[] Read(string path) {
-            if (!Local(path,true) || !Picture(path)) throw new IOException();
-            using(var input=PortSyncBackup.CopyJob.OpenPicture(path)) {
-                if(input.Length<32 || input.Length>8388608) throw new InvalidDataException();
-                byte[] data=new byte[(int)input.Length];
-                int pos=0;
-                while(pos<data.Length) {
-                    int count=input.Read(data,pos,data.Length-pos);
-                    if(count<1) throw new EndOfStreamException();
-                    pos+=count;
-                }
-                Bounds(data);
-                return data;
-            }
+    public sealed partial class CopyJob {
+        public RetirementQueue RetryCleanup(string folder,RetirementQueue retirements) {
+            return retirements.Retry((id,digest)=>VerifyVersion(folder,id,digest,true));
         }
     }
 }
@@ -2607,10 +4042,10 @@ function Invoke-BackupLoop {
     $profileFile=Join-Path $Root 'backup.dpapi'
     function New-Plan {
         return @{Enabled=$false;Daily=$true;At='03:00';Login=$true;Resume=$true;Mask=3
-            Roaming='';Local='';Folder=''}
+            Roaming='';Local='';Folder='';Hours=0;OnExit=$false;Online=$false;Keep=0;Cap=0;VaultKey=''}
     }
     function New-History {
-        return @{Manifest='';Known='';Pending='';PendingMask=0;Mixed=$false;Groups=0;Torrents=0;Resume=0;Verified=0L;Checked=0L;Count=0;Bytes=0L;Changed=0
+        return @{Versions=@();Retire=@();Released=0;Fingerprint='';Manifest='';Known='';Pending='';PendingMask=0;Mixed=$false;Groups=0;Torrents=0;Resume=0;Verified=0L;Checked=0L;Count=0;Bytes=0L;Changed=0
             Day='';Code='New';RecoveryId='';Icon=$false;Reason=''}
     }
     function Find-DriveFolder([string]$provider) {
@@ -2640,6 +4075,8 @@ function Invoke-BackupLoop {
         foreach ($key in @('Enabled','Daily','Login','Resume')) {
             if ($p[$key] -isnot [bool]) { throw 'Profile' }
         }
+        if ($p.Hours -lt 0 -or $p.Hours -gt 720 -or $p.Keep -lt 0 -or $p.Keep -gt 30 -or $p.Cap -lt 0 -or $p.Cap -gt 999999 -or $p.OnExit -isnot [bool] -or $p.Online -isnot [bool]) { throw 'Selection' }
+        if ($p.Keep -and $p.VaultKey -cnotmatch '\A[A-Za-z0-9+/]{64,2048}={0,2}\z') { throw 'Password' }
         if ($p.Enabled) {
             $paths=[PortSyncBackup.CopyJob]::Validate($p.Roaming,$p.Local,$p.Folder,$Root)
             $p.Roaming,$p.Local,$p.Folder=$paths
@@ -2651,20 +4088,38 @@ function Invoke-BackupLoop {
     function Unprotect-Plan([byte[]]$bytes) {
         return ,([Security.Cryptography.ProtectedData]::Unprotect($bytes,$null,'CurrentUser'))
     }
+    function Protect-VaultKey([byte[]]$bytes) {
+        try { return [Convert]::ToBase64String((Protect-Plan $bytes)) }
+        finally { [Array]::Clear($bytes,0,$bytes.Length) }
+    }
+    function Open-VaultKey($p) {
+        return ,(Unprotect-Plan ([Convert]::FromBase64String($p.VaultKey)))
+    }
+    function Get-Retirements($history) {
+        $retained=[string[]]@(foreach ($entry in $history.Versions) { $entry.Id })
+        $queue=[PortSyncBackup.RetirementQueue]::new($retained)
+        foreach ($entry in $history.Retire) {
+            $deferred=$entry.PSObject.Properties['Deferred'] -and $entry.Deferred -eq $true
+            $queue.Add($entry.Id,$entry.Hash,$deferred)
+        }
+        return $queue
+    }
+    function Keep-DeferredArchives($plan,$history) {
+        $kept=$history.Clone()
+        $kept.Retire=@(foreach ($entry in $history.Retire) { if (!$entry.Deferred) { $entry } })
+        # This action only relinquishes cleanup. It never opens the destination.
+        Save-Plan $plan $kept
+        return $kept
+    }
     function Save-Plan($p,$h) {
         [PortSyncBackup.CopyJob]::CheckPrivateFile($profileFile)
-        $bytes=[Text.Encoding]::UTF8.GetBytes((ConvertTo-Json @{Version=1;Plan=$p;History=$h} -Compress -Depth 4))
+        # Older builds must refuse a sealed plan instead of writing a plain mirror.
+        $format=if ($p.Keep) { 3 } else { 1 }
+        $bytes=[Text.Encoding]::UTF8.GetBytes((ConvertTo-Json @{Version=$format;Plan=$p;History=$h} -Compress -Depth 6))
         try { $blob=Protect-Plan $bytes }
         finally { [Array]::Clear($bytes,0,$bytes.Length) }
         if ($blob.Length -gt 32MB) { throw 'Limit' }
-        $temp=Join-Path $Root ([IO.Path]::GetRandomFileName())
-        $stream=[PortSyncBackup.CopyJob]::OpenPrivate($temp,$true)
-        try {
-            try { $stream.Write($blob,0,$blob.Length); $stream.Flush($true) }
-            finally { $stream.Dispose() }
-            if ([IO.File]::Exists($profileFile)) { [IO.File]::Replace($temp,$profileFile,[NullString]::Value) }
-            else { [IO.File]::Move($temp,$profileFile) }
-        } finally { if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) } }
+        [PortSyncBackup.CopyJob]::WritePrivateAtomic($profileFile,$blob)
     }
     function Read-Plan {
         $p=New-Plan
@@ -2675,22 +4130,37 @@ function Invoke-BackupLoop {
             $bytes=Unprotect-Plan ([PortSyncBackup.CopyJob]::ReadPrivate($profileFile,32MB))
             try { $doc=ConvertFrom-Json ([Text.Encoding]::UTF8.GetString($bytes)) }
             finally { [Array]::Clear($bytes,0,$bytes.Length) }
-            if ($doc.Version -ne 1) { throw 'Profile' }
-            foreach ($key in @($p.Keys)) { $p[$key]=$doc.Plan.$key }
+            if ($doc.Version -notin 1,2,3) { throw 'Profile' }
+            foreach ($key in @($p.Keys)) {
+                if ($doc.Plan.PSObject.Properties[$key]) { $p[$key]=$doc.Plan.$key }
+                elseif ($key -notin 'Hours','OnExit','Online','Keep','Cap','VaultKey') { throw 'Profile' }
+            }
             foreach ($key in @($h.Keys)) {
                 if ($doc.History.PSObject.Properties[$key]) { $h[$key]=$doc.History.$key }
-                elseif ($key -notin @('RecoveryId','Known','Pending','PendingMask','Mixed','Groups')) { throw 'Profile' }
+                elseif ($key -notin @('RecoveryId','Known','Pending','PendingMask','Mixed','Groups','Versions','Retire','Released','Fingerprint')) { throw 'Profile' }
             }
             if ($h.RecoveryId -and $h.RecoveryId -cnotmatch '\A[0-9]{8}-[0-9]{6}-[a-f0-9]{8}\z') { throw 'Profile' }
+            if (($doc.Version -ge 2) -ne [bool]$p.Keep -or @($h.Versions).Count -gt 30) { throw 'Profile' }
+            if ($h.Released -lt 0 -or $h.Released -gt [int]::MaxValue) { throw 'Profile' }
+            $queue=Get-Retirements $h
+            $h.Retire=$queue.Entries
+            $h.Released+=$queue.Released
+            if ($doc.Version -eq 2) {
+                # One-time migration. Never return the old key string to the worker.
+                $p.VaultKey=Protect-VaultKey ([PortSyncBackup.CopyJob]::UpgradeKey($p.VaultKey))
+                $doc.Plan.VaultKey=$null
+            }
             # Validate syntax without requiring the drive to have mounted yet.
             $copy=$p.Clone()
             if ($copy.Enabled -isnot [bool]) { throw 'Profile' }
             $copy.Enabled=$false
             Check-Plan $copy
+            if ($doc.Version -eq 2) { Save-Plan $p $h }
         }
         return @{Plan=$p; History=$h}
     }
     function Get-Failure($failure) {
+        [PortSyncLocal.Diagnostics]::Record('Backup',$failure.Exception)
         $ex=$failure.Exception.GetBaseException()
         if ($ex -is [PortSyncBackup.Problem]) { return $ex.Code }
         if ($ex -is [UnauthorizedAccessException]) { return 'Access' }
@@ -2706,34 +4176,56 @@ function Invoke-BackupLoop {
                 3 { return 'Paths' }
             }
         }
-        if ($ex.Message -cin @('Time','Selection','Limit','Profile','NoRecord','Review')) { return $ex.Message }
+        if ($ex.Message -cin @('Time','Selection','Limit','Profile','NoRecord','Review','Password','Budget','Unlock')) { return $ex.Message }
         return 'Unavailable'
     }
     function Show-BackupState($p,$h,[string]$code,[string]$reason='') {
         $summary=$h.Clone()
-        foreach ($key in 'Manifest','Known','Pending','PendingMask') { $summary.Remove($key) }
+        $summary.Deferred=@(foreach ($entry in $h.Retire) { if ($entry.Deferred) { $entry.Id } }).Count
+        foreach ($key in 'Manifest','Known','Pending','PendingMask','Retire','Fingerprint') { $summary.Remove($key) }
         if (!$reason) { $reason=$h.Reason }
         if (!$p.Enabled -and $code -notin @('Profile','Saving','Running','Partial','Interrupted','Restored','Reverted','Paused')) { $code='Off' }
-        $Bus.Snapshot=@{Plan=$p.Clone();Summary=$summary;Code=$code;Reason=$reason}
+        $publicPlan=$p.Clone()
+        $publicPlan.Remove('VaultKey')
+        $summary.Versions=@(foreach ($point in $h.Versions) {
+            @{Id=$point.Id;Mask=$point.Mask;At=$point.At;Size=$point.Size;Count=$point.Count}
+        })
+        $changes=if ($code -in @('Conflict','Drop')) { $Bus['Differences'] }
+        $Bus.Snapshot=@{Plan=$publicPlan;Summary=$summary;Code=$code;Reason=$reason;Differences=$changes}
     }
     function Get-DailyKey($p,[datetime]$now) {
         if (!$p.Enabled -or !$p.Daily) { return '' }
-        $at=$now.Date.Add([timespan]::ParseExact($p.At,'hh\:mm',[Globalization.CultureInfo]::InvariantCulture))
-        if ($now -lt $at) { $at=$at.AddDays(-1) }
-        return $at.ToString('yyyyMMdd',[Globalization.CultureInfo]::InvariantCulture)
+        return [PortSyncLocal.BackupSchedule]::Slot([datetimeoffset]$now,[TimeZoneInfo]::Local,$p.At,$p.Hours)
     }
     function Get-Schedule($p,$h,$clock,[datetime]$now,[long]$asleep) {
         if (!$p.Enabled) { return '' }
+        if ($p.OnExit -or $clock['WaitDatabase']) {
+            $clients=[Diagnostics.Process]::GetProcessesByName('qbittorrent')
+            foreach ($client in $clients) { $client.Dispose() }
+            if (!$clients.Length -and ($clock['Active'] -or ($clock['WaitDatabase'] -and $now -ge $clock.After))) {
+                $clock.Trigger='Client exit'
+                $clock.After=$now.AddSeconds(5)
+                $clock.WaitDatabase=$false
+            }
+            $clock.Active=[bool]$clients.Length
+        }
         if ($p.Resume -and $asleep -gt $clock.Sleep+1000) {
             $clock.Trigger='Wake'
             $clock.After=$now.AddSeconds(45)
         }
         $clock.Sleep=$asleep
-        if ($now -lt $clock.After) { return '' }
+        if ($now -lt $clock.After -or $clock['WaitDatabase']) { return '' }
         if ($clock.Trigger) { return $clock.Trigger }
         $day=Get-DailyKey $p $now
-        if ($day -and $day -gt $h.Day) { return 'Daily' }
+        if ($day -and $day -gt $h.Day -and $day -ne $clock['Suppressed']) { return 'Daily' }
         return ''
+    }
+    function Invoke-ScheduledCopy($plan,$history,$clock,$day,$repair,$approval) {
+        # A partial, cancelled or failed run must remain due after a restart.
+        $completed=Invoke-CopyPlan $plan $history $repair $approval
+        if ($day) { $completed.Day=$day }
+        $clock.Suppressed=''
+        return $completed
     }
     function Resolve-Checkpoint($p,$h) {
         if (!$h.Pending) { return }
@@ -2747,14 +4239,74 @@ function Invoke-BackupLoop {
         $h.Mixed=$true
         Save-Plan $p $h
     }
+    function Invoke-VersionPlan($p,$h,$repair,$approval,$job) {
+        $Bus.Differences=$null
+        $list=@($h.Versions)
+        if ($list.Count) {
+            $latest=$list[0]
+            $job.VerifyVersion($p.Folder,$latest.Id,$latest.Hash,$false)
+        }
+        try {
+            $job.PlanVersion($p.Roaming,$p.Local,$p.Folder,$Root,$p.Mask,$h.Manifest,$h.Torrents,$h.Resume,$repair,[string]$approval)
+        } catch {
+            if ($job.ReviewId) { $Bus.Differences=@{Id=$job.ReviewId;Files=$job.Differences.ToArray()} }
+            throw
+        }
+        $next=$h.Clone()
+        if (!$list.Count -or $job.Fingerprint -cne $h.Fingerprint) {
+            $key=Open-VaultKey $p
+            try { $id=$job.SaveVersion($p.Folder,$key,([long]$p.Cap*1MB)) }
+            finally { [Array]::Clear($key,0,$key.Length) }
+            $list=@([pscustomobject]@{Id=$id;Hash=$job.ArchiveHash;Size=$job.ArchiveBytes;At=[datetime]::UtcNow.Ticks;Mask=$job.Groups;Count=$job.Count})+$list
+        }
+        $sizes=[long[]]@(foreach ($entry in $list) { $entry.Size })
+        $keep=[PortSyncBackup.RetirementQueue]::Keep($sizes,$p.Keep,([long]$p.Cap*1MB))
+        $next.Versions=@($list[0..($keep-1)])
+        if (!$job.Changed -and $h.Fingerprint -and $h.Fingerprint -cne $job.Fingerprint) { $job.Changed=1 }
+        $next.Fingerprint=$job.Fingerprint
+        foreach ($k in 'Manifest','Groups','Count','Changed','Bytes','Torrents','Resume') { $next[$k]=$job.$k }
+        $next.Verified=[datetime]::UtcNow.Ticks
+        $next.Code='Healthy'
+        # Record retirement intent before deleting anything. Replaying a
+        # completed deletion is safe, including after a crash between saves.
+        $retired=Get-Retirements $next
+        for ($i=$keep;$i -lt $list.Count;$i++) {
+            $retired.Add($list[$i].Id,$list[$i].Hash,$false)
+        }
+        $next.Released+=$retired.Released
+        $next.Retire=$retired.Entries
+        Save-Plan $p $next
+        try {
+            $pending=$job.RetryCleanup($p.Folder,$retired)
+            $next.Retire=$pending.Entries
+            if ($pending.Failures) { $next.Code='Prune' }
+        } catch {
+            # The new archive is already committed. Keep the complete retry
+            # ledger on an unexpected cleanup error, never roll it back.
+            [PortSyncLocal.Diagnostics]::Record('Cleanup',$_.Exception)
+            $next.Code='Prune'
+        }
+        if ($LibraryOnly) { Save-Plan $p $next }
+        return $next
+    }
     function Invoke-CopyPlan($p,$h,[bool]$repair,$approval=$null) {
-        Resolve-Checkpoint $p $h
         $job=[PortSyncBackup.CopyJob]::new($Stop,$Bus)
+        try {
+            if ($p.Online -and ($p.Mask -band [int][PortSyncBackup.FileGroup]::Progress)) {
+                Check-Plan $p
+                $null=$job.BeginOnline($p.Local,$Root)
+            }
+            if ($p.Keep) { return Invoke-VersionPlan $p $h $repair $approval $job }
+            return Invoke-Mirror $p $h $repair $approval $job
+        } finally { $job.EndOnline() }
+    }
+    function Invoke-Mirror($p,$h,$repair,$approval,$job) {
+        Resolve-Checkpoint $p $h
         $Bus.Differences=$null
         try {
             $job.PlanCopy($p.Roaming,$p.Local,$p.Folder,$Root,$p.Mask,$h.Manifest,$h.Known,$h.Torrents,$h.Resume,$repair,[string]$approval)
         } catch {
-            if ($job.ReviewId) { $Bus.Differences=@{Id=$job.ReviewId;Files=$job.Differences} }
+            if ($job.ReviewId) { $Bus.Differences=@{Id=$job.ReviewId;Files=$job.Differences.ToArray()} }
             throw
         }
         if ($job.Pending) {
@@ -2778,7 +4330,7 @@ function Invoke-BackupLoop {
         $new.Groups=$job.Groups
         $new.Known=$job.Known
         $new.Manifest=$job.Manifest
-        if ($p.Mask -band 2) { $new.Torrents=$job.Torrents; $new.Resume=$job.Resume }
+        if ($p.Mask -band [int][PortSyncBackup.FileGroup]::Progress) { $new.Torrents=$job.Torrents; $new.Resume=$job.Resume }
         $new.Verified=[datetime]::UtcNow.Ticks
         $new.Count=$job.Count
         $new.Changed=$job.Changed
@@ -2793,19 +4345,29 @@ function Invoke-BackupLoop {
         if (!$next.Enabled) {
             $next=$p.Clone()
             $next.Enabled=$false
-        } else { Check-Plan $next }
+        } else {
+            if ($next['Secret']) {
+                try { $next.VaultKey=Protect-VaultKey ([PortSyncBackup.CopyJob]::CreateKey($next.Secret,$next.Confirm)) }
+                finally { $next.Secret.Dispose(); $next.Confirm.Dispose(); $next.Remove('Secret'); $next.Remove('Confirm') }
+            } elseif ($next.Keep) { $next.VaultKey=$p.VaultKey }
+            else { $next.VaultKey='' }
+            Check-Plan $next
+        }
         $n=$h.Clone()
-        if ($next.Folder -ne $p.Folder -or $next.Local -ne $p.Local -or $next.Roaming -ne $p.Roaming) {
+        if ($next.VaultKey -cne $p.VaultKey -or $next.Folder -ne $p.Folder -or $next.Local -ne $p.Local -or $next.Roaming -ne $p.Roaming) {
             $n=New-History
         } elseif ($next.Mask -ne $p.Mask) {
+            if ($next.Keep) { $n.Manifest=''; $n.Fingerprint=''; $n.Torrents=$n.Resume=0 }
             $n.Code='New'
             $n.Verified=0L
             $n.Count=$n.Changed=$n.Bytes=0
         }
+        if ($next.Hours -ne $p.Hours -or $next.At -ne $p.At) { $n.Day="" }
         Save-Plan $next $n
         return @{Plan=$next; History=$n}
     }
     function New-RecoveryReview($p,$h,[int]$mask) {
+        if ($p.Keep) { return New-VersionReview $p $h @{Mask=$mask;Index=0} }
         if (!$h.Verified -or !$h.Manifest) { throw 'NoRecord' }
         Resolve-Checkpoint $p $h
         $job=[PortSyncBackup.CopyJob]::new($Stop,$Bus)
@@ -2813,6 +4375,34 @@ function Invoke-BackupLoop {
         $preview=@{Mask=$mask;Count=$job.Count;Bytes=$job.Bytes;Replace=$job.ReplaceCount;Create=$job.CreateCount
             Until=[datetimeoffset]::UtcNow.AddMinutes(5)}
         return @{Job=$job; Preview=$preview; Clock=[Diagnostics.Stopwatch]::StartNew()}
+    }
+    function New-VersionReview($p,$h,$choice) {
+        $mask=$choice.Mask
+        $job=[PortSyncBackup.CopyJob]::new($Stop,$Bus)
+        $dest=$p
+        if (!$p.Roaming -or !$p.Local) {
+            $dest=@{Roaming=(Join-Path ([Environment]::GetFolderPath('ApplicationData')) 'qBittorrent')
+                Local=(Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'qBittorrent')}
+        }
+        $key=$null
+        $path=$choice['File']
+        if (!$path) {
+            if ($choice.Index -lt 0 -or $choice.Index -ge @($h.Versions).Count) { throw 'NoRecord' }
+            $entry=$h.Versions[$choice.Index]
+            if ($choice['Id'] -and $choice.Id -cne $entry.Id) { throw 'Review' }
+            $path=[PortSyncBackup.CopyJob]::VersionPath($p.Folder,$entry.Id)
+            $job.VerifyVersion($p.Folder,$entry.Id,$entry.Hash,$false)
+            $key=Open-VaultKey $p
+        }
+        $Bus.Progress='Authenticating encrypted snapshot'
+        try { $job.PreviewVersion($path,$key,$choice['Secret'],$dest.Roaming,$dest.Local,$Root,$mask) }
+        finally {
+            if ($key) { [Array]::Clear($key,0,$key.Length) }
+            if ($choice['Secret']) { $choice.Secret.Dispose() }
+        }
+        $preview=@{Mask=$mask;Count=$job.Count;Bytes=$job.Bytes;Replace=$job.ReplaceCount;Create=$job.CreateCount
+            Until=[datetimeoffset]::UtcNow.AddMinutes(5)}
+        return @{Job=$job;Preview=$preview;Clock=[Diagnostics.Stopwatch]::StartNew()}
     }
     function Test-RecoveryReview($review,$approval) {
         return ($review -and [object]::ReferenceEquals($review.Preview,$approval) -and
@@ -2850,10 +4440,12 @@ function Invoke-BackupLoop {
             $review=$state.Review
             $state.Review=$null
             if ($req.Action -eq 'Preview') {
-                $state.Review=New-RecoveryReview $p $h $req.Plan
-                $result=@{Code='Preview';Info=$state.Review.Preview;Files=$state.Review.Job.Differences}
+                if ($review) { $review.Job.ClearStage() }
+                $state.Review=if ($req.Plan -is [hashtable]) { New-VersionReview $p $h $req.Plan }
+                    else { New-RecoveryReview $p $h $req.Plan }
+                $result=@{Code='Preview';Info=$state.Review.Preview;Files=$state.Review.Job.Differences.ToArray()}
             } else {
-                Invoke-Recovery $p $h $review $req.Plan
+                try { Invoke-Recovery $p $h $review $req.Plan } finally { if ($review) { $review.Job.ClearStage() } }
                 $result=@{Code='Restored';Count=$review.Job.Changed;Replace=$review.Job.ReplaceCount}
             }
         } catch { $result=@{Code=(Get-Failure $_)} }
@@ -2862,7 +4454,8 @@ function Invoke-BackupLoop {
             Show-BackupState $p $h $h.Code
             $result.Recovery=$true
             $Bus.Recovery=$result
-            $Bus.Reply=$result
+            if ($LibraryOnly) { $Bus.Reply=$result }
+            else { $Bus.Responses.Enqueue($result) }
         }
     }
     if ($PSVersionTable.PSEdition -eq 'Desktop') { Add-Type -AssemblyName System.Security }
@@ -2877,63 +4470,79 @@ function Invoke-BackupLoop {
         Show-BackupState $plan $hist $hist.Code
         while (!$Stop.WaitOne(0)) {
             $Bus.Cancel=$false
-            $request=$Bus.Request
+            $request=$null
+            $null=$Bus.Commands.TryDequeue([ref]$request)
+            if (!$Bus.Commands.IsEmpty) { $null=$Bus.Wake.Set() }
+            if ($request -and $request.Action -eq 'Discard') {
+                if ($recoveryState.Review) { $recoveryState.Review.Job.ClearStage(); $recoveryState.Review=$null }
+                $Bus.Recovery=$null
+                continue
+            }
             $reason=''
             $repair=$false
             $approval=$null
             if ($request) {
-                $Bus.Request=$null
                 if ($request.Action -in @('Preview','Restore')) {
                     Invoke-RecoveryRequest $plan $hist $request $recoveryState
                     continue
                 }
+                if ($recoveryState.Review) { $recoveryState.Review.Job.ClearStage() }
                 $recoveryState.Review=$null
                 try {
                     switch ($request.Action) {
                         'Locate' {
-                            $Bus.Reply=@{Code='Located';Folder=(Find-DriveFolder $request.Plan)}
+                            $Bus.Responses.Enqueue(@{Code='Located';Folder=(Find-DriveFolder $request.Plan)})
                         }
                         'Detect' {
-                            $Bus.Reply=@{Code='Found';Plan=(Get-Defaults)}
+                            $Bus.Responses.Enqueue(@{Code='Found';Plan=(Get-Defaults)})
                         }
                         'Save' {
                             $first=!$plan.Enabled -or $request.Plan.Mask -ne $plan.Mask -or
-                                $request.Plan.Folder -ne $plan.Folder -or $request.Plan.Roaming -ne $plan.Roaming -or
+                                $request.Plan['Secret'] -or $request.Plan.Keep -ne $plan.Keep -or $request.Plan.Online -ne $plan.Online -or $request.Plan.Cap -ne $plan.Cap -or $request.Plan.Folder -ne $plan.Folder -or $request.Plan.Roaming -ne $plan.Roaming -or
                                 $request.Plan.Local -ne $plan.Local
                             $Bus.Recovery=$null
                             $record=Set-BackupPlan $plan $hist $request.Plan
                             $plan=$record.Plan
                             $hist=$record.History
                             $clock.Trigger=''
+                            $clock.Suppressed=''
+                            $clock.WaitDatabase=$clock.Active=$false
                             $clock.After=[datetime]::Now
                             $clock.Sleep=[PortSyncBackup.CopyJob]::SleepMillis()
                             if ($first -and $plan.Enabled) { $reason='Setup' }
                             Show-BackupState $plan $hist $hist.Code
-                            $Bus.Reply=@{Code='Saved'}
+                            $Bus.Responses.Enqueue(@{Code='Saved'})
+                        }
+                        'KeepOffline' {
+                            if (![object]::ReferenceEquals($request.Plan,$Bus.Snapshot)) { throw 'Review' }
+                            $hist=Keep-DeferredArchives $plan $hist
+                            Show-BackupState $plan $hist $hist.Code
+                            $Bus.Responses.Enqueue(@{Code='Kept'})
                         }
                         'Run' {
                             if ($plan.Enabled) { $reason='Manual' }
-                            else { $Bus.Reply=@{Code='Off'} }
+                            else { $Bus.Responses.Enqueue(@{Code='Off'}) }
                         }
                         'Repair' {
                             # A scheduled check can replace the reported conflict while
                             # the confirmation is still open or a request is queued.
-                            if (!$plan.Enabled) { $Bus.Reply=@{Code='Off'} }
+                            if (!$plan.Enabled) { $Bus.Responses.Enqueue(@{Code='Off'}) }
                             elseif ($Bus.Differences -and $hist.Code -in @('Conflict','Drop') -and
                                 [object]::ReferenceEquals($request.Plan,$Bus.Snapshot)) {
                                 $reason='Manual'
                                 $approval=$Bus.Differences.Id
                                 $repair=$true
-                            } else { $Bus.Reply=@{Code='Review'} }
+                            } else { $Bus.Responses.Enqueue(@{Code='Review'}) }
                         }
                     }
-                } catch { $Bus.Reply=@{Code=(Get-Failure $_)} }
+                } catch { $Bus.Responses.Enqueue(@{Code=(Get-Failure $_)}) }
             }
             if ($recoveryState.Review) {
                 if (Test-RecoveryReview $recoveryState.Review $recoveryState.Review.Preview) {
                     if ([Threading.WaitHandle]::WaitAny(@($Stop,$Bus.Wake),15000) -eq 0) { break }
                     continue
                 }
+                if ($recoveryState.Review) { $recoveryState.Review.Job.ClearStage() }
                 $recoveryState.Review=$null
                 $Bus.Recovery=@{Code='Review';Recovery=$true}
             }
@@ -2942,44 +4551,70 @@ function Invoke-BackupLoop {
                 $Bus.Recovery=$null
                 $Bus.Progress='Checking folders'
                 Show-BackupState $plan $hist 'Running' $reason
-                if ($reason -eq 'Manual') { $Bus.Reply=@{Code='Started'} }
+                if ($reason -eq 'Manual') { $Bus.Responses.Enqueue(@{Code='Started'}) }
                 $clock.Trigger=''
+                $clock.WaitDatabase=$false
                 $clock.After=[datetime]::Now
                 $day=Get-DailyKey $plan ([datetime]::Now)
-                try { $hist=Invoke-CopyPlan $plan $hist $repair $approval }
+                try {
+                    $hist=Invoke-ScheduledCopy $plan $hist $clock $day $repair $approval
+                }
                 catch {
                     $hist.Code=Get-Failure $_
-                    if ($hist.Code -in @('Unavailable','Paths','Database','Changing','Drive','Local','Roaming','Locked','Offline') -and
+                    if ($hist.Code -eq 'Database') {
+                        $clock.WaitDatabase=$true
+                        $clients=[Diagnostics.Process]::GetProcessesByName('qbittorrent')
+                        $clock.Active=[bool]$clients.Length
+                        foreach ($client in $clients) { $client.Dispose() }
+                        $clock.After=[datetime]::Now.AddMinutes(15)
+                    }
+                    elseif ($hist.Code -in @('Cancelled','Conflict','Drop','Review','Damaged','Profile','Unsafe')) {
+                        # Avoid looping after cancellation or while awaiting a decision.
+                        # This suppression is in memory only, never a completed slot.
+                        $clock.Suppressed=$day
+                    }
+                    elseif ($hist.Code -in @('Unavailable','Paths','Changing','Drive','Local','Roaming','Locked','Offline','Full','Budget') -and
                         ($plan.Login -or $plan.Resume -or $plan.Daily)) {
                         $clock.Trigger='Retry'
                         $clock.After=[datetime]::Now.AddMinutes(15)
                     }
                 }
+                if ($hist.Code -notin @('Healthy','Prune') -and $clock.After -le [datetime]::Now) {
+                    $clock.After=[datetime]::Now.AddMinutes(15)
+                }
                 $hist.Reason=$reason
                 $hist.Checked=[datetime]::UtcNow.Ticks
-                if ($day) { $hist.Day=$day }
                 try { Save-Plan $plan $hist }
                 catch { $hist.Code='Profile' }
                 Show-BackupState $plan $hist $hist.Code
                 $Bus.Cancel=$false
             }
             # Off and manual-only configurations wake only on a request or exit.
-            $waitMs=if ($plan.Enabled -and ($plan.Daily -or $plan.Resume -or $clock.Trigger)) { 15000 } else { -1 }
+            $waitMs=if ($plan.Enabled -and ($plan.Daily -or $plan.Resume -or $plan.OnExit -or $clock.Trigger -or $clock.WaitDatabase)) { 15000 } else { -1 }
             if ([Threading.WaitHandle]::WaitAny(@($Stop,$Bus.Wake),$waitMs) -eq 0) { break }
         }
-    } catch { $Bus.Failed=$true }
+      } catch {
+        [PortSyncLocal.Diagnostics]::Record('Backup',$_.Exception)
+        $Bus.Failed=$true
+    }
+    finally { if ($recoveryState.Review) { $recoveryState.Review.Job.ClearStage() } }
 }
 
 function Start-BackupService {
     param($Bus,$Stop,$Root)
     $shell=$null
     try {
+        if (!$Bus.ContainsKey('Commands')) {
+            $Bus.Commands=[Collections.Concurrent.ConcurrentQueue[object]]::new()
+            $Bus.Responses=[Collections.Concurrent.ConcurrentQueue[object]]::new()
+        }
         Initialize-BackupEngine
         $shell=[PowerShell]::Create()
         $code=(Get-Command Invoke-BackupLoop -CommandType Function).ScriptBlock.ToString()
         $null=$shell.AddScript($code).AddArgument($Bus).AddArgument($Stop).AddArgument($Root)
         return @{Shell=$shell;Task=$shell.BeginInvoke()}
     } catch {
+        if ('PortSyncLocal.Diagnostics' -as [type]) { [PortSyncLocal.Diagnostics]::Record('Startup',$_.Exception) }
         $Bus.Failed=$true
         if ($shell) { $shell.Dispose() }
     }
@@ -3592,6 +5227,32 @@ function Get-TrayLayout {
                 <TextBlock Name="RestorePaths" TextWrapping="Wrap" LineHeight="19" Margin="0,6,0,0" Foreground="#DCD8EC" FontSize="13"/>
               </StackPanel>
             </Border>
+            <Border Background="#1D1932" CornerRadius="12" Padding="17,15" Margin="0,12,0,0">
+              <StackPanel>
+                <DockPanel>
+                  <Path Style="{StaticResource Line}" Data="M6,10 V7 A6,6 0 0 1 18,7 V10 M4,10 H20 V22 H4 Z M12,15 V17" Width="17" Height="17" Stretch="Uniform" Stroke="#79ECCD" Margin="0,0,10,0"/>
+                  <TextBlock FontSize="15" FontWeight="SemiBold" Text="Restore point"/>
+                </DockPanel>
+                <StackPanel Name="HistoryPanel">
+                  <ListBox Name="Snapshots" AutomationProperties.Name="Restore points" MaxHeight="118" Margin="0,10,0,0" Padding="4" Background="#151228" Foreground="#ECE6FF" BorderBrush="#493E6A" ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                    <ListBox.ItemContainerStyle><Style TargetType="ListBoxItem"><Setter Property="Padding" Value="8,6"/><Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ListBoxItem">
+                      <Border Name="Item" Padding="{TemplateBinding Padding}" CornerRadius="5" Background="Transparent"><ContentPresenter/></Border>
+                      <ControlTemplate.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Item" Property="Background" Value="#322A50"/></Trigger>
+                      <Trigger Property="IsSelected" Value="True"><Setter TargetName="Item" Property="Background" Value="#6846C6"/></Trigger></ControlTemplate.Triggers>
+                    </ControlTemplate></Setter.Value></Setter></Style></ListBox.ItemContainerStyle>
+                  </ListBox>
+                  <StackPanel Name="ExternalPanel">
+                    <TextBlock FontSize="12.5" Foreground="#C3BADA" LineHeight="18" TextWrapping="Wrap" Margin="0,6,0,5" Text="Enter a trusted .qbk file path and the original passphrase. Close qBittorrent first."/>
+                    <DockPanel>
+                      <Button Name="BrowseSnapshot" DockPanel.Dock="Right" Content="Browse" AutomationProperties.Name="Choose encrypted snapshot" Style="{StaticResource Secondary}" Padding="12,0" Margin="8,0,0,0" Height="34"/>
+                      <TextBox Name="ImportFile" MaxLength="248" AutomationProperties.Name="Path to encrypted backup" Style="{StaticResource SettingInput}"/>
+                    </DockPanel>
+                    <PasswordBox Name="ImportKey" MaxLength="256" AutomationProperties.Name="Recovery passphrase" Background="#141226" Foreground="#F0EDFF" BorderBrush="#534582" BorderThickness="1" Padding="10,0" Height="36" VerticalContentAlignment="Center" Margin="0,5,0,3"/>
+                  </StackPanel>
+                </StackPanel>
+                <TextBlock Name="HistoryHint" FontSize="12.5" Margin="0,6,0,0" Foreground="#C3BADA" TextWrapping="Wrap"/>
+              </StackPanel>
+            </Border>
             <Border Background="#1D1932" CornerRadius="10" Margin="0,12,0,12" Padding="16,14">
               <StackPanel>
                 <TextBlock FontSize="15" FontWeight="SemiBold" Text="Choose what to restore"/>
@@ -3638,6 +5299,11 @@ function Get-TrayLayout {
                 </DockPanel>
                 <TextBlock Name="PeerLabel" FontWeight="SemiBold" FontSize="15" TextWrapping="Wrap"/>
                 <TextBlock Name="PeerHint" Foreground="#C4BDDD" FontSize="13" LineHeight="18" TextWrapping="Wrap" Margin="0,3,0,0"/>
+                <Button Name="ExternalGuide" HorizontalAlignment="Left" Margin="0,9,0,0" Style="{StaticResource Secondary}" Content="Check from another network" Height="32" Padding="12,0"/>
+                <StackPanel Name="ExternalSteps" Visibility="Collapsed">
+                  <TextBlock Name="ExternalPort" FontWeight="SemiBold" Foreground="#79ECCD" Margin="0,12,0,0"/>
+                  <TextBlock FontSize="12.5" Foreground="#C3BADA" LineHeight="18" TextWrapping="Wrap" Margin="0,6,0,5" Text="Use a second device outside your VPN. Test only your own VPN exit address and the TCP port above. A third-party checker can record both. See the guide for a Windows command. qBitKeep sends nothing to a test service."/>
+                </StackPanel>
                 <TextBlock Text="BACKUPS" Foreground="#B8A3FF" FontWeight="SemiBold" FontSize="11.5" Margin="0,14,0,4"/>
                 <TextBlock Name="HealthBackup" TextWrapping="Wrap" LineHeight="20" FontSize="14"/>
               </StackPanel>
@@ -3701,6 +5367,13 @@ function Get-TrayLayout {
                 </StackPanel>
               </Grid>
             </Border>
+            <Border Name="CleanupPanel" Visibility="Collapsed" Background="#1D1932" BorderBrush="#40355F" BorderThickness="1" CornerRadius="10" Padding="15,12" Margin="0,12,0,0">
+              <StackPanel>
+                <TextBlock Text="Snapshot cleanup" FontWeight="SemiBold" FontSize="14" Foreground="#FAF9FF"/>
+                <TextBlock Name="CleanupNote" TextWrapping="Wrap" Margin="0,4,0,0" Foreground="#D6D0EB" LineHeight="19" FontSize="13"/>
+                <Button Name="KeepOffline" Content="Keep online copies" HorizontalAlignment="Left" Style="{StaticResource Secondary}" Margin="0,10,0,0" Height="34"/>
+              </StackPanel>
+            </Border>
             <Border Background="#1D1932" CornerRadius="10" Padding="12,15" Margin="0,12,0,0">
               <UniformGrid Rows="1">
                 <StackPanel><TextBlock Style="{StaticResource Meta}" Text="Files verified"/><TextBlock Name="TotalFiles" FontWeight="SemiBold" Style="{StaticResource Time}" FontSize="20"/></StackPanel>
@@ -3723,7 +5396,7 @@ function Get-TrayLayout {
                 <TextBlock Style="{StaticResource Field}" Margin="28,0,14,0" Text="SHA-256 verified" Grid.Row="1"/>
                 <TextBlock Name="BackupVerified" Style="{StaticResource Value}" Grid.Row="1" Grid.Column="1"/>
                 <Path Grid.Row="2" Style="{StaticResource Line}" Width="17" Height="17" Stretch="Uniform" Stroke="#BFA8FA" HorizontalAlignment="Left" Data="M3,5 H21 V21 H3 Z M3,10 H21 M8,2 V8 M16,2 V8 M7,15 H12"/>
-                <TextBlock Style="{StaticResource Field}" Margin="28,0,14,0" Text="Daily schedule" Grid.Row="2"/>
+                <TextBlock Style="{StaticResource Field}" Margin="28,0,14,0" Text="Schedule" Grid.Row="2"/>
                 <TextBlock Name="BackupDaily" Style="{StaticResource Value}" Grid.Row="2" Grid.Column="1"/>
                 <Path Grid.Row="3" Style="{StaticResource Line}" Width="17" Height="17" Stretch="Uniform" Stroke="#BFA8FA" HorizontalAlignment="Left" Data="M14,2 L4,14 H11 L10,22 20,10 H13 Z"/>
                 <TextBlock Style="{StaticResource Field}" Margin="28,0,14,0" Text="Extra checks" Grid.Row="3"/>
@@ -3756,17 +5429,17 @@ function Get-TrayLayout {
                 <DockPanel Margin="0,6,0,0">
                   <TextBlock DockPanel.Dock="Left" Width="92" FontSize="13" Foreground="#CFC9E6" VerticalAlignment="Center" Text="Settings"/>
                   <Button DockPanel.Dock="Right" Name="PickRoaming" Style="{StaticResource Quiet}" MinWidth="66" Height="34" Margin="6,0,0,0" Content="Browse" AutomationProperties.Name="Choose Settings folder"/>
-                  <TextBox Style="{StaticResource SettingInput}" Name="Roaming" Margin="0" FontSize="13" AutomationProperties.Name="Settings folder"/>
+                  <TextBox Style="{StaticResource SettingInput}" Name="Roaming" MaxLength="248" Margin="0" FontSize="13" AutomationProperties.Name="Settings folder"/>
                 </DockPanel>
                 <DockPanel Margin="0,6,0,0">
                   <TextBlock DockPanel.Dock="Left" Width="92" FontSize="13" Foreground="#CFC9E6" VerticalAlignment="Center" Text="Data"/>
                   <Button DockPanel.Dock="Right" Name="PickLocal" Style="{StaticResource Quiet}" MinWidth="66" Height="34" Margin="6,0,0,0" Content="Browse" AutomationProperties.Name="Choose Data folder"/>
-                  <TextBox Style="{StaticResource SettingInput}" Name="Local" Margin="0" FontSize="13" AutomationProperties.Name="Data folder"/>
+                  <TextBox Style="{StaticResource SettingInput}" Name="Local" MaxLength="248" Margin="0" FontSize="13" AutomationProperties.Name="Data folder"/>
                 </DockPanel>
                 <DockPanel Margin="0,6,0,0">
                   <TextBlock DockPanel.Dock="Left" Width="92" FontSize="13" Foreground="#CFC9E6" VerticalAlignment="Center" Text="Destination"/>
                   <Button DockPanel.Dock="Right" Name="PickFolder" Style="{StaticResource Quiet}" MinWidth="66" Height="34" Margin="6,0,0,0" Content="Browse" AutomationProperties.Name="Choose a local or synchronized destination"/>
-                  <TextBox Style="{StaticResource SettingInput}" Name="Folder" Margin="0" FontSize="13" AutomationProperties.Name="Backup destination"/>
+                  <TextBox Style="{StaticResource SettingInput}" Name="Folder" MaxLength="248" Margin="0" FontSize="13" AutomationProperties.Name="Backup destination"/>
                 </DockPanel>
                 <UniformGrid Rows="1" Margin="92,6,0,0">
                   <Button Name="ChooseProtonDrive" Content="Proton Drive" Style="{StaticResource Quiet}" Height="30" FontSize="12.5"/>
@@ -3780,12 +5453,21 @@ function Get-TrayLayout {
               <StackPanel>
                 <TextBlock Text="Check for changes" FontWeight="SemiBold" Margin="0,0,0,8"/>
                 <DockPanel>
-                  <CheckBox Name="Daily" DockPanel.Dock="Left" Style="{StaticResource Option}" Content="Daily at"/>
+                  <CheckBox Name="Daily" DockPanel.Dock="Left" Style="{StaticResource Option}" Content="Start at"/>
                   <TextBox Name="At" DockPanel.Dock="Left" Width="74" MaxLength="16" Style="{StaticResource SettingInput}" Margin="9,0,14,0" AutomationProperties.Name="Daily time in 24-hour format"/>
                   <CheckBox Name="Login" DockPanel.Dock="Left" Style="{StaticResource Option}" Content="At sign-in" Margin="4,0,16,0"/>
                   <CheckBox Name="Resume" Style="{StaticResource Option}" Content="On wake"/>
                 </DockPanel>
                 <Border Height="1" Background="#2E2849" Margin="0,12,0,10"/>
+                <DockPanel>
+                  <CheckBox DockPanel.Dock="Right" Name="OnExit" Style="{StaticResource Option}" Content="On client exit" Margin="12,0,0,0"/>
+                  <TextBlock DockPanel.Dock="Left" VerticalAlignment="Center" Text="Repeat every (hours)" Margin="0,0,10,0"/>
+                  <TextBox Name="Hours" MaxLength="3" AutomationProperties.Name="Repeat interval in hours" Style="{StaticResource SettingInput}"/>
+                </DockPanel>
+                <TextBlock FontSize="12.5" Foreground="#C3BADA" LineHeight="18" TextWrapping="Wrap" Margin="0,6,0,5" Text="Use 1 for hourly, 24 for daily or 168 for weekly from Monday. Clear Start at to disable timed checks."/>
+                <CheckBox Name="Online" Style="{StaticResource Option}" Content="Allow online SQLite snapshots" Margin="0,4,0,0"/>
+                <TextBlock FontSize="12.5" Foreground="#C3BADA" LineHeight="18" TextWrapping="Wrap" Margin="0,6,0,5" Text="Optional for torrents.db. Captures committed changes only. A busy database waits for a clean exit."/>
+                <Border Height="1" Background="#2E2849" Margin="0,8,0,10"/>
                 <TextBlock Text="Include in backup" FontWeight="SemiBold" Margin="0,0,0,6"/>
                 <UniformGrid Columns="2">
                   <CheckBox Name="ConfigFiles" Style="{StaticResource Option}" Content="Settings and categories"/>
@@ -3794,6 +5476,24 @@ function Get-TrayLayout {
                   <CheckBox Name="PluginFiles" Style="{StaticResource Option}" Content="Search plugins"/>
                   <CheckBox Name="GeoFiles" Style="{StaticResource Option}" Content="GeoIP databases"/>
                 </UniformGrid>
+              </StackPanel>
+            </Border>
+            <Border Background="#1D1932" CornerRadius="12" Padding="17,15" Margin="0,12,0,0">
+              <StackPanel>
+                <DockPanel>
+                  <Path Style="{StaticResource Line}" Data="M6,10 V7 A6,6 0 0 1 18,7 V10 M4,10 H20 V22 H4 Z M12,15 V17" Width="17" Height="17" Stretch="Uniform" Stroke="#79ECCD" Margin="0,0,10,0"/>
+                  <TextBlock FontSize="15" FontWeight="SemiBold" Text="Encrypted history"/>
+                </DockPanel>
+                <UniformGrid Columns="2" Margin="0,12,0,0">
+                  <StackPanel Margin="0,0,7,0"><TextBlock Text="Versions to keep"/><TextBox Name="Keep" MaxLength="2" AutomationProperties.Name="Versions to keep" Style="{StaticResource SettingInput}"/></StackPanel>
+                  <StackPanel Margin="7,0,0,0"><TextBlock Text="Limit (MiB)"/><TextBox Name="Cap" MaxLength="6" AutomationProperties.Name="Storage limit in MiB" Style="{StaticResource SettingInput}"/></StackPanel>
+                </UniformGrid>
+                <TextBlock FontSize="12.5" Foreground="#C3BADA" LineHeight="18" TextWrapping="Wrap" Margin="0,6,0,5" Text="0 versions keeps the regular file copy. Choose 1 to 30 for encrypted snapshots instead. A limit of 0 means unlimited space."/>
+                <TextBlock Text="New recovery passphrase" FontWeight="SemiBold" Margin="0,6,0,0"/>
+                <PasswordBox Name="CreateKey" MaxLength="256" AutomationProperties.Name="New recovery passphrase" Background="#141226" Foreground="#F0EDFF" BorderBrush="#534582" BorderThickness="1" Padding="10,0" Height="36" VerticalContentAlignment="Center" Margin="0,5,0,3"/>
+                <TextBlock Text="Confirm passphrase" FontSize="13" Margin="0,5,0,0"/>
+                <PasswordBox Name="RepeatKey" MaxLength="256" AutomationProperties.Name="Confirm recovery passphrase" Background="#141226" Foreground="#F0EDFF" BorderBrush="#534582" BorderThickness="1" Padding="10,0" Height="36" VerticalContentAlignment="Center" Margin="0,5,0,3"/>
+                <TextBlock FontSize="12.5" Foreground="#C3BADA" LineHeight="18" TextWrapping="Wrap" Margin="0,6,0,5" Text="Use 12 or more characters. Save it outside this PC. Leave both fields empty to keep your key. Old files remain when changing modes or keys."/>
               </StackPanel>
             </Border>
             <TextBlock Margin="2,10,2,0" FontSize="12.5" LineHeight="18" TextWrapping="Wrap" Foreground="#FFDCBA" Text="Settings, RSS and torrent files can contain private URLs and credentials. Downloaded content and qBitKeep logins are excluded."/>
@@ -3886,6 +5586,14 @@ function Get-TrayLayout {
                       </StackPanel>
                     </Button>
                   </UniformGrid>
+                  <UniformGrid Rows="1" Margin="0,0,0,10">
+                    <Button Name="UsePIA" Style="{StaticResource Secondary}" AutomationProperties.Name="PIA client" Margin="2,0" Height="34" Padding="4,0">
+                      <StackPanel Orientation="Horizontal"><Image Name="PIAChoiceMark" Width="16" Height="16" Margin="0,0,7,0"/><TextBlock Text="PIA client" VerticalAlignment="Center"/></StackPanel>
+                    </Button>
+                    <Button Name="UsePMP" Style="{StaticResource Secondary}" AutomationProperties.Name="NAT-PMP" Margin="2,0" Height="34" Padding="4,0">
+                      <StackPanel Orientation="Horizontal"><Image Name="PMPChoiceMark" Width="16" Height="16" Margin="0,0,7,0"/><TextBlock Text="NAT-PMP" VerticalAlignment="Center"/></StackPanel>
+                    </Button>
+                  </UniformGrid>
                   <TextBlock Name="ProviderHelp" TextWrapping="Wrap" Foreground="#CBC4E1" FontSize="13" LineHeight="19"/>
                   <StackPanel Name="CustomProvider" Visibility="Collapsed">
                     <TextBlock Text="Windows VPN adapter name" FontWeight="SemiBold" FontSize="13" Margin="0,14,0,0"/>
@@ -3897,13 +5605,14 @@ function Get-TrayLayout {
                     <WrapPanel Name="AdapterChoices" Orientation="Horizontal"/>
                     <TextBlock Name="AdapterList" Visibility="Collapsed" TextWrapping="Wrap" FontSize="12.5" Foreground="#C7B6FF" LineHeight="18" Margin="0,6,0,0"/>
                     <TextBlock Text="Choose your VPN tunnel. Avoid physical network adapters. The watcher checks its name and qBittorrent binding. It cannot verify who operates the adapter." TextWrapping="Wrap" FontSize="12.5" Foreground="#B7AFCF" LineHeight="18" Margin="0,4,0,12"/>
+                    <StackPanel Name="GatewayPanel"><TextBlock Text="VPN gateway IPv4" FontWeight="SemiBold"/><TextBox Name="Gateway" MaxLength="15" AutomationProperties.Name="NAT-PMP VPN gateway" Style="{StaticResource SettingInput}"/></StackPanel>
                     <StackPanel Name="FixedPanel">
-                      <TextBlock Text="Port assigned by your VPN" FontSize="13" FontWeight="SemiBold"/>
+                      <TextBlock Text="Port (optional for NAT-PMP)" FontSize="13" FontWeight="SemiBold"/>
                       <TextBox Name="FixedInput" MaxLength="5" Style="{StaticResource SettingInput}" AutomationProperties.Name="Fixed forwarded port"/>
                     </StackPanel>
                     <StackPanel Name="FilePanel">
                       <TextBlock Text="Local port file" FontSize="13" FontWeight="SemiBold"/>
-                      <TextBox Name="FileInput" MaxLength="480" Style="{StaticResource SettingInput}" AutomationProperties.Name="Full local path to the provider port file"/>
+                      <TextBox Name="FileInput" MaxLength="248" Style="{StaticResource SettingInput}" AutomationProperties.Name="Full local path to the provider port file"/>
                       <DockPanel>
                         <TextBox DockPanel.Dock="Right" Name="AgeInput" MaxLength="4" Width="82" Style="{StaticResource SettingInput}" AutomationProperties.Name="Port file expiry in seconds"/>
                         <TextBlock Text="Expire after 15 to 3600 seconds" VerticalAlignment="Center" FontSize="13"/>
@@ -3912,7 +5621,18 @@ function Get-TrayLayout {
                   </StackPanel>
                 </StackPanel>
               </Border>
-              <CheckBox Name="PauseSync" Style="{StaticResource Option}" Content="Pause port sync and keep backup scheduling active" Margin="7,14,0,0"/>
+<Border Background="#1D1932" CornerRadius="12" Padding="17,15" Margin="0,12,0,0">
+              <StackPanel>
+                <DockPanel>
+                  <Path Style="{StaticResource Line}" Data="M3,12 A9,9 0 1 1 6,19 M3,5 V12 H10" Width="17" Height="17" Stretch="Uniform" Stroke="#79ECCD" Margin="0,0,10,0"/>
+                  <TextBlock FontSize="15" FontWeight="SemiBold" Text="Connection recovery"/>
+                </DockPanel>
+                <CheckBox Name="Rebind" Style="{StaticResource Option}" Margin="0,9,0,3" Content="Repair a stale VPN address on the same adapter"/>
+                <CheckBox Name="Restart" Style="{StaticResource Option}" Content="Restart a disconnected standard client once"/>
+                <TextBlock FontSize="12.5" Foreground="#C3BADA" LineHeight="18" TextWrapping="Wrap" Margin="0,6,0,5" Text="After 3 minutes disconnected, request a clean exit. Never force quit or restart on a firewall warning."/>
+              </StackPanel>
+            </Border>
+                          <CheckBox Name="PauseSync" Style="{StaticResource Option}" Content="Pause port sync and keep backup scheduling active" Margin="7,14,0,0"/>
             </StackPanel>
             <StackPanel Name="SafetyPage" Visibility="Collapsed">
               <DockPanel Margin="1,0,1,8">
@@ -4361,10 +6081,10 @@ function Start-Tray {
         AppearanceRoot=$AppearanceRoot
         Snapshot=(New-TraySnapshot (New-WatchState) 'Starting.' 0)
         Backup=[hashtable]::Synchronized(@{
-            Wake=[Threading.AutoResetEvent]::new($false); Request=$null; Reply=$null
+            Wake=[Threading.AutoResetEvent]::new($false); Commands=[Collections.Concurrent.ConcurrentQueue[object]]::new(); Responses=[Collections.Concurrent.ConcurrentQueue[object]]::new()
             Snapshot=$null; Cancel=$false; Failed=$false; Progress=''
         })
-        Ready=$false; Options=$Options.Clone(); Blocked=$Blocked; Checking=$false; Wake=$Wake; Request=$null; Reply=$null
+        Ready=$false; Options=$Options.Clone(); Blocked=$Blocked; Checking=$false; Wake=$Wake; Commands=[Collections.Concurrent.ConcurrentQueue[object]]::new(); Responses=[Collections.Concurrent.ConcurrentQueue[object]]::new()
     })
     $loop = {
         param($Shared, $Signal, [string]$Layout, [string]$MenuLayout)
@@ -4374,7 +6094,7 @@ function Start-Tray {
             Previous=$null; Masked=$false; StalePort=$false; Expired=$false; Good=$null
             Closing=$false; Size=0; Art=$null; WarningStep=0; Busy=$false; Page='Sync'
             SavedUntil=[datetimeoffset]::MinValue; CopiedUntil=[datetimeoffset]::MinValue
-            CopiedSlot=''; CopiedValue=''; Motion=$Shared.Options.Motion; Pending=''; BackupKey=''; LastBackup=$null
+            CopiedSlot=''; CopiedValue=''; Motion=$Shared.Options.Motion; Pending=''; CleanupError=''; BackupKey=''; LastBackup=$null
             SyncEvent=@{}; BackupEvent=@{}; Events=[Collections.Generic.List[string]]::new()
             ForwardedValue=''; ListeningValue=''; ConfirmAction=$null; Brushes=@{}
         }
@@ -4417,19 +6137,9 @@ function Start-Tray {
         function Write-Appearance($state) {
             if (!$Shared.AppearanceRoot) { throw 'No local profile' }
             $file=[IO.Path]::Combine($Shared.AppearanceRoot,'appearance.dpapi')
-            $temp=[IO.Path]::Combine($Shared.AppearanceRoot,[IO.Path]::GetRandomFileName())
-            $created=$false
             $text='PPS1 '+($state.Colors -join ' ')+"`n"+$state.Photo
             $bytes=[Security.Cryptography.ProtectedData]::Protect([Text.Encoding]::UTF8.GetBytes($text),$null,'CurrentUser')
-            try {
-                $output=[PortSyncBackup.CopyJob]::OpenPrivate($temp,$true)
-                $created=$true
-                try { $output.Write($bytes,0,$bytes.Length); $output.Flush($true) } finally { $output.Dispose() }
-                if ([IO.File]::Exists($file)) {
-                    if ([IO.File]::GetAttributes($file) -band [IO.FileAttributes]::ReparsePoint) { throw 'Link' }
-                    [IO.File]::Replace($temp,$file,[NullString]::Value)
-                } else { [IO.File]::Move($temp,$file) }
-            } finally { if ($created -and [IO.File]::Exists($temp)) { [IO.File]::Delete($temp) } }
+            [PortSyncBackup.CopyJob]::WritePrivateAtomic($file,$bytes)
         }
         function Read-Backdrop([string]$path) {
             $bytes=[PortSyncDesktop.Pictures]::Read($path)
@@ -4955,20 +6665,21 @@ function Start-Tray {
                                'Vault','UploadArrow','BackupTitle','BackupDetail','TotalFiles','TotalChanges','TotalSize',
                                'BackupChecked','BackupVerified','BackupDaily','BackupEvents','FolderHint','Plan','EnableCopy',
                                'DetectFolders','PickRoaming','Roaming','PickLocal','Local','PickFolder','Folder',
+                               'Online','Hours','OnExit','Keep','Cap','CreateKey','RepeatKey','Snapshots','HistoryPanel','ExternalPanel','BrowseSnapshot','ImportFile','ImportKey','HistoryHint',
                                'Daily','At','Login','Resume','ConfigFiles','TorrentFiles','FeedFiles',
                                'PluginFiles','GeoFiles','Tabs','SyncTab','SyncTabText','BackupTab','BackupTabText','BackupFlag','BackupActions',
                                'Recovery','Recover','RecoveryActions','RecoveryBack','ApplyRestore','RestoreGroups',
                                'RestoreTotal','RestoreNew','RestoreReplace','RestoreDate','RestorePaths','RecoveryNote',
                                'RestoreSettings','RestoreProgress','RestoreFeeds','RestorePlugins','RestoreGeo',
-                               'SyncNow','CopySummary','PeerLabel','PeerHint','PeerTime',
+                               'ExternalGuide','ExternalSteps','ExternalPort','SyncNow','CopySummary','PeerLabel','PeerHint','PeerTime',
                                'HealthTab','HealthText','Health','HealthSync','HealthBackup','AlertState','Alerts','PollCost',
                                'CpuShare','WorkingSet','ClearEvents','RecentEvents',
-                               'Manage','RunCopy','PlanActions','PlanNote','CancelPlan','SavePlan',
+                               'Manage','RunCopy','CleanupPanel','CleanupNote','KeepOffline','PlanActions','PlanNote','CancelPlan','SavePlan',
                                'WatcherTitle','SampleFrame','PhotoSample','LookTab','LookPage','LookPhoto','LookLogo','LookReset','LookName','Looks','Swatches','Mixer','RgbRows',
                                'ColorSample','ColorLabel','HexColor','SetColor','DiscardColor','LookPlain','LookAlpine','ChoosePhoto',
                                'NextPhoto','PhotoNote','Landscape','PhotoLayer','Wallpaper',
                                'GeneralTab','ProviderTab','SafetyTab','GeneralPage','ProviderPage','SafetyPage',
-                               'GeneralHelp','ProviderHelp','ConnectionCard','UseProton','UseFixed','UseFile','CustomProvider',
+                               'GeneralHelp','ProviderHelp','ConnectionCard','UsePIA','UsePMP','GatewayPanel','Gateway','PIAChoiceMark','PMPChoiceMark','Restart','Rebind','UseProton','UseFixed','UseFile','CustomProvider',
                                'AdapterInput','FixedInput','FileInput','AgeInput','FixedPanel','FilePanel','ListAdapters','AdapterList','AdapterChoices',
                                'PauseSync','ResetChecks','GuardTorrent','GuardWeb','GuardProxy','GuardFrame','GuardWhitelist','GuardScope','GuardCSRF','GuardHost','GuardLogin','SourceLabel','SourceMark',
                                'AdapterMark','QuickMark','PreviewMark','ProtonChoiceMark','FixedChoiceMark','FileChoiceMark',
@@ -5025,6 +6736,10 @@ function Start-Tray {
                 })
                 $controls.HealthTab.add_Click({ Set-Page 'Health' })
                 $controls.SyncNow.add_Click({ Request-QuickSync })
+                $controls.ExternalGuide.add_Click({
+                    if ($view.Masked -or !$view.Good) { return }
+                    $details.ExternalSteps.Visibility=if ($details.ExternalSteps.Visibility -eq 'Visible') { 'Collapsed' } else { 'Visible' }
+                })
                 $controls.CopySummary.add_Click({
                     Refresh-Display
                     try {
@@ -5033,7 +6748,25 @@ function Start-Tray {
                     } catch { $details.CopySummary.Content='Clipboard busy' }
                     $view.SummaryUntil=[datetimeoffset]::UtcNow.AddSeconds(2)
                 })
-                $controls.ClearEvents.add_Click({ $view.Events.Clear(); $view.HealthDirty=$true; Update-Health })
+                $controls.ClearEvents.add_Click({ $view.Events.Clear(); [PortSyncLocal.Diagnostics]::Clear(); $view.HealthDirty=$true; Update-Health })
+                $controls.Snapshots.add_SelectionChanged({ Update-VersionChoice })
+                $controls.ImportFile.add_TextChanged({ $view.Review=$null; $view.BackupKey='' })
+                $controls.BrowseSnapshot.add_Click({
+                    if ($view.Masked -or $view.Pending -or $view.Page -ne 'Recovery') { return }
+                    try {
+                        $dialog=[Microsoft.Win32.OpenFileDialog]::new()
+                        $dialog.Title='Open a trusted local qBitKeep snapshot'
+                        $dialog.Filter='Encrypted qBitKeep snapshot (*.qbk)|*.qbk'
+                        $dialog.DereferenceLinks=$false
+                        $dialog.CheckFileExists=$true
+                        $dialog.Multiselect=$false
+                        if ($dialog.PSObject.Properties['AddToRecent']) { $dialog.AddToRecent=$false }
+                        if ($dialog.ShowDialog($details.Window)) {
+                            $details.ImportKey.Clear()
+                            $details.ImportFile.Text=$dialog.FileName
+                        }
+                    } catch { $details.RecoveryNote.Text='Enter the full local path of a trusted .qbk file.' }
+                })
                 $controls.Recover.add_Click({ Open-Recovery })
                 $controls.RecoveryBack.add_Click({ Set-Page 'Vault' })
                 $controls.ApplyRestore.add_Click({ Review-Recovery })
@@ -5048,6 +6781,8 @@ function Start-Tray {
                     $hint=if ($view.Masked) { 'Tunnel' } else { [PortSyncDesktop.VpnMark]::ForAdapter($details.AdapterInput.Text) }
                     Set-VpnMark $details.PreviewMark $hint
                 })
+                $controls.UsePIA.add_Click({ Set-SourceChoice 'PIA' })
+                $controls.UsePMP.add_Click({ Set-SourceChoice 'PMP' })
                 $controls.UseProton.add_Click({ Set-SourceChoice 'Proton' })
                 $controls.UseFixed.add_Click({ Set-SourceChoice 'Fixed' })
                 $controls.UseFile.add_Click({ Set-SourceChoice 'File' })
@@ -5072,6 +6807,16 @@ function Start-Tray {
                 $controls.ChooseOneDrive.add_Click({ Request-Backup 'Locate' 'OneDrive' })
                 $controls.ChooseDropbox.add_Click({ Request-Backup 'Locate' 'Dropbox' })
                 $controls.Manage.add_Click({ Edit-Backup })
+                $controls.KeepOffline.add_Click({
+                    $snapshot=$Shared.Backup.Snapshot
+                    if (!$snapshot -or !$snapshot.Summary.Deferred -or $view.Masked -or $view.Pending) { return }
+                    $note="Keep $($snapshot.Summary.Deferred) older online-only copies outside automatic cleanup? They will still use cloud storage. No files will be deleted or downloaded."
+                    Show-Confirm 'Keep online copies?' $note 'Keep copies' $false ({
+                        if (!$view.Masked -and [object]::ReferenceEquals($snapshot,$Shared.Backup.Snapshot)) {
+                            Request-Backup 'KeepOffline' $snapshot
+                        }
+                    }.GetNewClosure())
+                })
                 $controls.RunCopy.add_Click({ Run-BackupAction })
                 $controls.PickRoaming.add_Click({ Browse-BackupFolder 'Roaming' })
                 $controls.PickLocal.add_Click({ Browse-BackupFolder 'Local' })
@@ -5225,10 +6970,14 @@ function Start-Tray {
             $data = [Windows.DataObject]::new()
             $data.SetText($value)
             $flag = [IO.MemoryStream]::new([byte[]](0,0,0,0))
+            $history=[IO.MemoryStream]::new([byte[]](0,0,0,0))
+            $cloud=[IO.MemoryStream]::new([byte[]](0,0,0,0))
             try {
+                $data.SetData('CanIncludeInClipboardHistory',$history)
+                $data.SetData('CanUploadToCloudClipboard',$cloud)
                 $data.SetData('ExcludeClipboardContentFromMonitorProcessing',$flag)
                 [Windows.Clipboard]::SetDataObject($data,$true)
-            } finally { $flag.Dispose() }
+            } finally { $flag.Dispose(); $history.Dispose(); $cloud.Dispose() }
         }
         function Copy-PortSlot([string]$slot) {
             if ($view.Masked -or $view.ConfirmAction -or $slot -notin @('Port','Listening','Forwarded')) { return }
@@ -5249,9 +6998,9 @@ function Start-Tray {
         }
         function Request-Backup([string]$action,$plan=$null) {
             $bus=$Shared.Backup
-            if ($bus.Failed -or $view.Pending -or $bus.Request) { return }
+            if ($bus.Failed -or $view.Pending) { return }
             $view.Pending=$action
-            $bus.Request=@{Action=$action;Plan=$plan}
+            $bus.Commands.Enqueue(@{Action=$action;Plan=$plan})
             $null=$bus.Wake.Set()
             $details.Plan.IsEnabled=$details.SavePlan.IsEnabled=$false
             $details.PlanNote.Text='Checking local folders...'
@@ -5262,6 +7011,8 @@ function Start-Tray {
             $vault=$page -eq 'Vault'
             $plan=$page -eq 'Plan'
             $settings=$page -eq 'Settings'
+            $details.ExternalSteps.Visibility='Collapsed'
+            $details.ExternalPort.Text=''
             $health=$page -eq 'Health'
             $recover=$page -eq 'Recovery'
             $activeBg = Get-Brush -Surface '#3B3061'
@@ -5301,6 +7052,15 @@ function Start-Tray {
             $settings = $page -eq 'Settings'
             $health=$page -eq 'Health'
             $recover=$page -eq 'Recovery'
+            if (!$plan) { $details.CreateKey.Clear(); $details.RepeatKey.Clear() }
+            if (!$recover) {
+                $details.ImportFile.Clear()
+                $details.ImportKey.Clear()
+                if ($previous -eq 'Recovery' -and !$view.Pending) {
+                    $Shared.Backup.Commands.Enqueue(@{Action='Discard'})
+                    $null=$Shared.Backup.Wake.Set()
+                }
+            }
             if (!$recover) {
                 $details.RestorePaths.Text=''
                 $view.Review=$view.RecoveryResult=$null
@@ -5339,7 +7099,7 @@ function Start-Tray {
                 $details.PortInput.Clear()
                 $details.AddressInput.Clear()
                 Clear-AdapterChoices
-                foreach ($id in 'AdapterInput','FixedInput','FileInput','AgeInput') { $details[$id].Text='' }
+                foreach ($id in 'AdapterInput','FixedInput','FileInput','AgeInput','Gateway') { $details[$id].Text='' }
                 $details.IntervalInput.Clear()
                 $details.Feedback.Text = ''
             }
@@ -5370,6 +7130,11 @@ function Start-Tray {
             Set-Page 'Plan'
             Fill-BackupPaths $p
             $details.EnableCopy.IsChecked=$p.Enabled -or !$p.Folder
+            $details.Keep.Text=[string]$p.Keep
+            $details.Cap.Text=[string]$p.Cap
+            $details.Hours.Text=if ($p.Hours) { [string]$p.Hours } else { '24' }
+            $details.Online.IsChecked=$p.Online
+            $details.OnExit.IsChecked=$p.OnExit
             $details.At.Text=$p.At
             foreach ($key in @('Daily','Login','Resume')) { $details[$key].IsChecked=$p[$key] }
             $bit=1
@@ -5408,6 +7173,23 @@ function Start-Tray {
             $p=@{Enabled=[bool]$details.EnableCopy.IsChecked;At=$details.At.Text.Trim();Mask=0}
             foreach ($key in @('Roaming','Local','Folder')) { $p[$key]=$details[$key].Text.Trim() }
             foreach ($key in @('Daily','Login','Resume')) { $p[$key]=[bool]$details[$key].IsChecked }
+            if ($p.Enabled) {
+                if ($details.Hours.Text -notmatch '\A[1-9]\d{0,2}\z' -or [int]$details.Hours.Text -gt 720 -or
+                    $details.Keep.Text -notmatch '\A[0-9]{1,2}\z' -or [int]$details.Keep.Text -gt 30 -or
+                    $details.Cap.Text -notmatch '\A[0-9]{1,6}\z') {
+                    $details.PlanNote.Text='Choose 1 to 720 hours, 0 to 30 versions and 0 to 999999 MiB.'
+                    return
+                }
+                $p.Hours=if ([int]$details.Hours.Text -eq 24) { 0 } else { [int]$details.Hours.Text }
+                $p.Online=[bool]$details.Online.IsChecked
+                $p.OnExit=[bool]$details.OnExit.IsChecked
+                $p.Keep=[int]$details.Keep.Text
+                $p.Cap=[int]$details.Cap.Text
+                if (!$p.Keep -and ($details.CreateKey.SecurePassword.Length -or $details.RepeatKey.SecurePassword.Length)) {
+                    $details.PlanNote.Text='Set versions to at least 1 to enable encryption.'
+                    return
+                }
+            }
             $bit=1
             foreach ($key in $fileGroups) {
                 if ($details[$key].IsChecked) { $p.Mask+=$bit }
@@ -5420,8 +7202,23 @@ function Start-Tray {
                 if ($p.At -cnotmatch '\A(?:[01][0-9]|2[0-3]):[0-5][0-9]\z') { $details.PlanNote.Text='Enter a 24-hour time such as 03:00.'; return }
                 $destination=$p.Folder.TrimEnd('\')+'\qBittorrent'
                 $question="Save this backup destination?`n$destination`n`nOnly choose a private, trusted folder. Torrent and settings files can contain credentials. Enabling backups or changing the selection starts a check now."
+                if ($p.Keep) {
+                    $question="Save encrypted snapshots to $destination\Versions? Keep the passphrase safe. Older tracked versions beyond the count or storage limit will be removed after a verified backup. Existing plain files are not encrypted."
+                } elseif ($Shared.Backup.Snapshot.Plan.Keep) {
+                    $question="Stop encryption and copy files in plaintext to $destination? Anyone with folder access may read private tracker keys and profile settings. Existing snapshots remain."
+                }
+                if ($p.Online -and !$Shared.Backup.Snapshot.Plan.Online) {
+                    $question+=' Online SQLite captures committed changes only and temporarily stores an unencrypted local database.'
+                }
                 $pendingPlan = $p
-                Show-Confirm 'Confirm backup destination' $question 'Save settings' $false ({ Request-Backup 'Save' $pendingPlan }.GetNewClosure())
+                Show-Confirm 'Confirm backup destination' $question 'Save settings' $true ({
+                    if ($pendingPlan.Keep -and ($details.CreateKey.SecurePassword.Length -or $details.RepeatKey.SecurePassword.Length)) {
+                        $pendingPlan.Secret=$details.CreateKey.SecurePassword
+                        $pendingPlan.Confirm=$details.RepeatKey.SecurePassword
+                        $details.CreateKey.Clear(); $details.RepeatKey.Clear()
+                    }
+                    Request-Backup 'Save' $pendingPlan
+                }.GetNewClosure())
                 return
             }
             Request-Backup 'Save' $p
@@ -5430,21 +7227,47 @@ function Start-Tray {
             if (!$ticks) { return 'Not yet' }
             return [datetime]::new($ticks,[DateTimeKind]::Utc).ToLocalTime().ToString('MMM d, HH:mm')
         }
-        function Open-Recovery {
+        function Update-VersionChoice {
+            if ($view.Page -ne 'Recovery' -or $details.Snapshots.SelectedIndex -lt 0) { return }
+            $view.Review=$view.RecoveryResult=$null
+            $view.BackupKey=''
+            $index=$details.Snapshots.SelectedIndex
+            $import=$index -eq $view.ImportIndex
+            $details.ExternalPanel.Visibility=if ($import) { 'Visible' } else { 'Collapsed' }
             $s=$Shared.Backup.Snapshot
-            if (!$s -or !$s.Summary.Verified -or $s.Code -eq 'Running' -or $view.Pending) { return }
-            $details.RestoreDate.Text=if ($s.Summary.Mixed) { 'Partial update   /   Files may be from different checks' } else { 'Last verified   /   '+(Get-BackupTime $s.Summary.Verified) }
-            $available=if ($s.Summary.Groups) { $s.Summary.Groups } else { $s.Plan.Mask }
-            if ($view.Masked) { $details.RestorePaths.Text='Folders hidden. Preview shows counts only.' }
-            else { $details.RestorePaths.Text="From   $($s.Plan.Folder)\qBittorrent`nTo        $($s.Plan.Roaming)`n            $($s.Plan.Local)" }
+            $available=if ($import) { 31 } elseif ($s.Plan.Keep) { $view.Points[$index].Mask }
+                elseif ($s.Summary.Groups) { $s.Summary.Groups } else { $s.Plan.Mask }
+            $details.HistoryHint.Text=if ($import) { 'Only select groups present in the snapshot. Executable plugins require extra care.' }
+                else { 'Preview compares this point with your current profile.' }
             for ($i=0;$i -lt 5;$i++) {
                 $control=$details[$restoreGroups[$i]]
                 $control.IsEnabled=[bool]($available -band (1 -shl $i))
                 $control.IsChecked=$control.IsEnabled -and $i -lt 2
             }
-            $view.Review=$null
-            $view.RecoveryResult=$null
+        }
+        function Open-Recovery {
+            $s=$Shared.Backup.Snapshot
+            if (!$s -or $s.Code -eq 'Running' -or $view.Pending) { return }
+            $details.RestoreDate.Text=if ($s.Summary.Mixed) { 'Partial update   /   Files may be from different checks' } elseif (!$s.Summary.Verified) { 'Recovery from another installation' } else { 'Last verified   /   '+(Get-BackupTime $s.Summary.Verified) }
+            $details.RestorePaths.Text=if ($view.Masked) { 'Folders hidden. Preview shows counts only.' }
+                elseif (!$s.Plan.Roaming) { 'To   Default qBittorrent folders in this Windows account' }
+                else { "To   $($s.Plan.Roaming)`n       $($s.Plan.Local)" }
+            $view.Review=$view.RecoveryResult=$null
+            $view.Points=@($s.Summary.Versions)
+            $details.Snapshots.Items.Clear()
+            if ($s.Plan.Keep) {
+                foreach ($item in $view.Points) {
+                    $label=(Get-BackupTime $item.At)+'    /    '+$item.Count+' files    /    '+('{0:N1} MiB' -f ($item.Size/1MB))
+                    $null=$details.Snapshots.Items.Add($label)
+                }
+            } elseif ($s.Summary.Verified) { $null=$details.Snapshots.Items.Add('Latest verified files') }
+            $view.ImportIndex=$details.Snapshots.Items.Count
+            if (!$view.Masked) { $null=$details.Snapshots.Items.Add('Open an encrypted snapshot from disk') }
+            $details.HistoryPanel.Visibility=if ($view.Masked) { 'Collapsed' } else { 'Visible' }
             Set-Page 'Recovery'
+            $details.Snapshots.SelectedIndex=0
+            Update-VersionChoice
+            Refresh-Backup
         }
         function Get-RecoveryMask {
             $value=0
@@ -5459,7 +7282,16 @@ function Start-Tray {
             $review=$view.Review
             if (!$review -or ![object]::ReferenceEquals($view.RecoveryResult,$Shared.Backup.Recovery) -or $review.Mask -ne $mask -or $review.Until -le [datetimeoffset]::UtcNow) {
                 $view.Review=$null
-                Request-Backup 'Preview' $mask
+                $index=$details.Snapshots.SelectedIndex
+                if ($index -lt 0) { return }
+                if ($index -eq $view.ImportIndex) {
+                    if ($view.Masked -or !$details.ImportFile.Text.Trim()) { $details.RecoveryNote.Text='Enter the full path to a .qbk file.'; return }
+                    $choice=@{Mask=$mask;File=$details.ImportFile.Text.Trim();Secret=$details.ImportKey.SecurePassword}
+                    $details.ImportKey.Clear()
+                    Request-Backup 'Preview' $choice
+                } elseif ($Shared.Backup.Snapshot.Plan.Keep) {
+                    Request-Backup 'Preview' @{Mask=$mask;Index=$index;Id=$view.Points[$index].Id}
+                } else { Request-Backup 'Preview' $mask }
                 return
             }
             if ($view.Masked -or (!$review.Replace -and !$review.Create)) { return }
@@ -5483,6 +7315,7 @@ function Start-Tray {
             $mask=Get-RecoveryMask
             $result=$view.RecoveryResult
             $busy=[bool]($running -or $view.Pending)
+            $details.HistoryPanel.IsEnabled=!$busy
             $details.RestoreGroups.IsEnabled=!$busy
             $details.ApplyRestore.IsEnabled=!$busy -and !$bus.Failed -and $mask -gt 0
             $details.ApplyRestore.Content='Preview changes'
@@ -5570,13 +7403,15 @@ function Start-Tray {
                 default { 'Check backup status' }
             }
             $source=switch ($Shared.Options.Source) {
+                'PIA' { 'PIA client' }
+                'PMP' { 'NAT-PMP' }
                 'Proton' { 'VPN log' }
                 'Fixed' { 'Fixed port' }
                 'File' { 'Port file' }
                 default { 'Off' }
             }
             $peer=Get-ConnectionLabel $data $now
-            return "qBitKeep 1.3.4  /  Local checks`r`nSource: $source`r`nSync: $sync`r`nqBittorrent: $peer`r`nBackups: $backup"
+            return "qBitKeep 1.4.3  /  Local checks`r`nSource: $source`r`nSync: $sync`r`nqBittorrent: $peer`r`nBackups: $backup"
         }
         function Update-ConnectionCard($data,$now) {
             $details.SyncNow.IsEnabled=$data.CanSync -and !$Shared.Checking -and !$view.Busy
@@ -5613,6 +7448,9 @@ function Start-Tray {
             }
             $details.PeerLabel.Text=$label
             $details.PeerLabel.Foreground=Get-Brush $color
+            if ($label -in 'Connected','Firewalled','Disconnected','Unavailable' -and $data.Peer -is [hashtable] -and $data.Peer['Inbound']) {
+                $hint+=' '+$data.Peer.Inbound
+            }
             $details.PeerHint.Text=$hint
         }
         function Get-WarningText([bool]$backup,[string]$code,[string]$sync,$data) {
@@ -5623,7 +7461,7 @@ function Start-Tray {
                     'Partial' { return 'Backup recovery could not undo every change. Keep qBittorrent closed and open Health.' }
                     'Interrupted' { return 'Restore was interrupted. Keep qBittorrent closed and review Recovery.' }
                     'Profile' { return 'Backup settings could not be opened. Check the Windows account and available space.' }
-                    'Overdue' { return 'No verified backup in 26 hours. Open Backups and run a check.' }
+                    'Overdue' { return 'A scheduled backup is overdue. Open Backups and run a check.' }
                     'Conflict' { return 'A backup file changed outside the watcher. Review changes before replacing it.' }
                     'Drop' { return 'Torrent or resume file counts dropped by over 25%. Review your backup sources.' }
                     'Verify' { return 'A backup failed SHA-256 verification. Check the drive and the local copy.' }
@@ -5688,16 +7526,26 @@ function Start-Tray {
                 try { $notify.ShowBalloonTip(7500,'qBitKeep',$text,[Windows.Forms.ToolTipIcon]::Warning) } catch {}
             }
             if (!$visible) { $view.Sample=$null; return }
+            $details.ExternalGuide.IsEnabled=[bool]($view.Good -and !$view.Masked -and !$view.Expired)
+            if (!$details.ExternalGuide.IsEnabled) { $details.ExternalSteps.Visibility='Collapsed'; $details.ExternalPort.Text='' }
+            elseif ($details.ExternalSteps.Visibility -eq 'Visible') { $details.ExternalPort.Text='Current TCP port   /   '+$data.Listening }
             Update-ConnectionCard $data $now
             $details.HealthSync.Text=if ($stalled) { 'The watcher has stopped reporting. Check the system clock or restart the watcher.' }
                 elseif ($view.Expired) { 'The last check expired. Waiting for a fresh VPN lease and Web UI readback.' }
                 else { $data.Status }
             $details.HealthSync.Foreground=Get-Brush $(if ($view.Good) { '#74EBD1' } elseif ($fault) { '#FF9CB5' } else { '#E3DEF8' })
             $details.HealthBackup.Text=$details.BackupTitle.Text+'  /  '+$details.BackupDetail.Text
+            if ($Shared.Backup.Snapshot -and $Shared.Backup.Snapshot.Summary.Verified) {
+                $details.HealthBackup.Text+='  /  Restore preview available'
+            }
             $details.HealthBackup.Foreground=Get-Brush $(if ($backupIssue) { '#FF9CB5' } else { '#E3DEF8' })
             $details.PollCost.Text=if ($null -ne $data.PollMs) { "$($data.PollMs) ms" } else { '--' }
             $details.RecentEvents.Text=if ($view.Events.Count) { $view.Events -join "`n" } else { 'No changes since clearing.' }
-            $details.AlertState.Text=$(if ($Shared.Options.Alerts) { 'Windows alerts on.' } else { 'Windows alerts off.' })+' Only the last eight changes stay in memory. CPU and memory cover the watcher process.'
+            if ('PortSyncLocal.Diagnostics' -as [type]) {
+                $log=[PortSyncLocal.Diagnostics]::Snapshot()
+                if ($log.Length) { $details.RecentEvents.Text+="`n`nLocal diagnostics (UTC)`n"+($log -join "`n") }
+            }
+            $details.AlertState.Text=$(if ($Shared.Options.Alerts) { 'Windows alerts on.' } else { 'Windows alerts off.' })+' Last 8 changes and 32 error codes stay in memory. CPU and memory cover the watcher process.'
             try {
                 $proc=[Diagnostics.Process]::GetCurrentProcess()
                 try {
@@ -5721,13 +7569,17 @@ function Start-Tray {
                 'Local' { return 'The Local profile is missing. Choose the folder that contains BT_backup or torrents.db.' }
                 'Drive' { return 'The selected backup folder is missing. Start your sync app and check the parent folder in Backup settings.' }
                 'Access' { return 'Windows denied file access. Check folder permissions and Controlled Folder Access for this account.' }
-                'LongPath' { return 'A file path exceeds the Windows path limit. Choose a shorter parent path.' }
+                'LongPath' { return 'A full path exceeds the 248-character safety limit. Choose a shorter parent path.' }
                 'Full' { return 'The drive is out of space. Make room for both the new files and safety copies.' }
                 'Offline' { return 'The cloud file provider is offline. Start your sync app and make the backup available offline.' }
                 'Locked' { return 'Another program has locked a file. Exit qBittorrent and wait for Drive to finish syncing.' }
                 'Missing' { return 'A file from the last verification is missing. Check Drive sync and version history before backing up again.' }
                 'ClientOpen' { return 'qBittorrent is running. Choose File > Exit and wait for it to close in every Windows session.' }
                 'Storage' { return 'The live profile uses a torrent database absent from this backup. Check the qBittorrent storage mode.' }
+                'Budget' { return 'One full snapshot exceeds your storage limit. Increase it or select fewer groups.' }
+                'Unlock' { return 'Passphrase or authentication failed. Check the file and passphrase before trying again.' }
+                'Password' { return 'Enter matching passphrases of 12 to 256 characters. Avoid repeating a single character. Keep a copy outside this PC.' }
+                'Prune' { return 'Snapshot saved. An older version is locked or changed. Cleanup will retry after the next backup. Check the Versions folder.' }
                 'NoRecord' { return 'No verified file list is available for this profile. Use the manual recovery guide in README.md.' }
                 'NoFiles' { return 'At least one selected group had no verified files. Uncheck empty groups and preview again.' }
                 'Review' { return 'The selection, backup or local files changed, or the preview expired. Review the files and try again.' }
@@ -5743,25 +7595,27 @@ function Start-Tray {
                 'Unsafe' { return 'Choose separate, local folders. Network paths, links and overlapping folders are blocked.' }
                 'Empty' { return 'Selected data is missing or empty. Check your folders and file groups.' }
                 'Changing' { return 'Files changed during the check. Try again when qBittorrent is idle.' }
-                'Database' { return 'The SQLite database may be live. Close qBittorrent cleanly before retrying.' }
+                'Database' { return 'SQLite is in use or has a journal. Exit qBittorrent cleanly. The watcher will retry automatically.' }
                 'Limit' { return 'The selection exceeds a safety limit. Check the selected folders and file sizes.' }
                 'Conflict' { return 'A destination file differs from the previous backup. Check both locations before replacing it.' }
-                'Drop' { return 'Torrent or resume file counts fell by more than 25%. Review the source before continuing.' }
+                'Drop' { return 'Selected files, torrents or resume counts fell by more than 25%. Review the source before continuing.' }
                 'Verify' { return 'A SHA-256 check failed. Check the disk and the local Drive folder before retrying.' }
                 'Profile' { return 'Cannot access encrypted backup settings. Check your Windows account and available space.' }
                 'Cancelled' { return 'Stopped safely. Completed files stay in place. Preview recovery or check again to verify the full selection.' }
                 'New' { return 'Run a check to verify the current selection.' }
                 'Off' { return 'Choose the files to copy and when to check for changes. Your current files stay in place.' }
                 'Time' { return 'Enter a 24-hour time such as 03:00.' }
-                'Selection' { return 'Select at least one file group.' }
+                'Selection' { return 'Choose at least one group present in this backup. For an imported snapshot, uncheck any groups it did not contain.' }
                 default { return 'Check folder access, free space and sync app availability. Close any locked files.' }
             }
         }
         function Refresh-Backup {
             $bus=$Shared.Backup
-            $reply=$bus.Reply
-            if ($reply) {
-                $bus.Reply=$null
+            $reply=$null
+            if ($bus.Responses.TryDequeue([ref]$reply)) {
+                if ($view.Pending -eq 'KeepOffline') {
+                    $view.CleanupError=if ($reply.Code -ne 'Kept') { Get-BackupMessage $reply.Code } else { '' }
+                }
                 $view.Pending=''
                 $view.BackupKey=''
                 $details.Plan.IsEnabled=$details.SavePlan.IsEnabled=$true
@@ -5803,8 +7657,8 @@ function Start-Tray {
             }
             $code=if ($bus.Failed) { 'Profile' } else { $s.Code }
             if ($code -eq 'Healthy' -and $s.Plan.Daily -and
-                ([datetime]::UtcNow.Ticks-$s.Summary.Verified) -gt [timespan]::FromHours(26).Ticks) { $code='Overdue' }
-            $key="$code/$($view.Page)/$($view.Pending)/$($view.Masked)/$($bus.Cancel)"
+                ([datetime]::UtcNow.Ticks-$s.Summary.Verified) -gt [timespan]::FromHours($(if ($s.Plan.Hours) { $s.Plan.Hours+2 } else { 26 })).Ticks) { $code='Overdue' }
+            $key="$code/$($view.Page)/$($view.Pending)/$($view.Masked)/$([object]::ReferenceEquals($bus.Cancel,$s))"
             if ($code -eq 'Running') { $key+=$bus.Progress }
             if ($view.Page -eq 'Recovery' -and $view.Review) {
                 $key+=[string]($view.Review.Until -gt [datetimeoffset]::UtcNow -and [object]::ReferenceEquals($view.RecoveryResult,$bus.Recovery))
@@ -5816,8 +7670,8 @@ function Start-Tray {
             $view.BackupCode=$code
             $view.HealthDirty=$true
             Refresh-Recovery $bus $s $running
-            $details.Recover.IsEnabled=[bool]($s -and $s.Summary.Verified -and !$bus.Failed -and !$view.Pending -and !$running)
-            $details.Recover.ToolTip=if ($view.Masked) { 'Preview file counts with private paths hidden.' } elseif (!$s -or !$s.Summary.Verified) { 'Requires a verified backup from this installation.' } else { 'Preview and restore files from the last verified backup.' }
+            $details.Recover.IsEnabled=[bool]($s -and (!$view.Masked -or $s.Summary.Verified) -and !$bus.Failed -and !$view.Pending -and !$running)
+            $details.Recover.ToolTip=if ($view.Masked) { 'Preview file counts with private paths hidden.' } elseif (!$s -or !$s.Summary.Verified) { 'Open an encrypted snapshot from another PC.' } else { 'Preview and restore files from the last verified backup.' }
             $failed=$code -notin @('Off','New','Healthy','Running','Restored','Paused')
             $details.BackupFlag.Text=if ($failed) { '!' } else { '' }
             if ($menu.Window.IsVisible) { Refresh-TrayMenu }
@@ -5839,11 +7693,12 @@ function Start-Tray {
                 'Interrupted' { 'Restore interrupted' }
                 'Paused' { 'Backups paused' }
                 'Off' { 'Backups are off' }
-                'Running' { if ($bus.Cancel) { 'Stopping safely' } else { 'Checking files' } }
+                'Running' { if ([object]::ReferenceEquals($bus.Cancel,$s)) { 'Stopping safely' } else { 'Checking files' } }
                 'Healthy' { 'Local copy verified' }
-                'Overdue' { 'Daily check overdue' }
+                'Overdue' { 'Scheduled check overdue' }
                 'New' { 'Ready to back up' }
                 'Cancelled' { 'Check stopped' }
+                'Prune' { 'Cleanup needs attention' }
                 'Drop' { 'Review file count' }
                 'Conflict' { 'Review changes' }
                 'Database' { 'Waiting for database' }
@@ -5853,15 +7708,25 @@ function Start-Tray {
             $details.BackupDetail.Text=switch ($code) {
                 'Running' { $bus.Progress }
                 'Healthy' { if ($s.Summary.Changed) { 'Updated files passed SHA-256 verification. The original files are untouched.' } else { 'No changes found. All selected files matched their local copies.' } }
-                'Overdue' { 'No successful verification in the last 26 hours. Run a check now.' }
+                'Overdue' { 'A scheduled verification is overdue. Run a check now.' }
                 default { Get-BackupMessage $code }
             }
+            $deferred=if ($s) { [int]$s.Summary.Deferred } else { 0 }
+            $released=if ($s) { [int]$s.Summary.Released } else { 0 }
+            $details.CleanupPanel.Visibility=if ($deferred -or $released) { 'Visible' } else { 'Collapsed' }
+            $details.CleanupNote.Text=@(
+                if ($deferred) { "Online-only snapshots awaiting cleanup ($deferred). Make them available locally to verify and remove them on the next check." }
+                if ($released) { "Older copies outside automatic cleanup ($released). Review the Versions folder manually." }
+                if ($view.CleanupError) { $view.CleanupError }
+            ) -join "`n"
+            $details.KeepOffline.Visibility=if ($deferred) { 'Visible' } else { 'Collapsed' }
+            $details.KeepOffline.IsEnabled=!($bus.Failed -or $view.Pending -or $running -or $view.Masked)
             $details.Manage.IsEnabled=!($bus.Failed -or $view.Pending -or $running -or $view.Masked)
-            $details.RunCopy.IsEnabled=!($bus.Failed -or $view.Pending -or $bus.Cancel -or ($view.Masked -and $code -in @('Drop','Conflict','Off')))
+            $details.RunCopy.IsEnabled=!($bus.Failed -or $view.Pending -or [object]::ReferenceEquals($bus.Cancel,$s) -or ($view.Masked -and $code -in @('Drop','Conflict','Off')))
             if ($s -and !$s.Plan.Enabled -and !$running -and $view.Masked) { $details.RunCopy.IsEnabled=$false }
             $details.RunCopy.Content=if ($running) { 'Stop check' } elseif ($s -and !$s.Plan.Enabled -and $s.Plan.Folder) { 'Enable backups' }
                 elseif ($s -and !$s.Plan.Enabled) { 'Set up backups' }
-                elseif ($code -in @('Drop','Conflict')) { if ($bus.Differences) { 'Review changes' } else { 'Check again' } } else { 'Back up now' }
+                elseif ($code -in @('Drop','Conflict')) { if ($s.Differences) { 'Review changes' } else { 'Check again' } } else { 'Back up now' }
             $details.Manage.Content=if ($view.Masked) { 'Show ports to edit' } else { 'Backup settings' }
             $details.Manage.ToolTip=if ($view.Masked) { 'Select Show ports to reveal folder paths.' } else { 'Folders, schedule and file groups' }
             if (!$s) { return }
@@ -5873,18 +7738,19 @@ function Start-Tray {
             $details.TotalChanges.Text=if ($h.Verified) { '{0:N0}' -f $h.Changed } else { '--' }
             $details.TotalSize.Text=if (!$h.Verified) { '--' } elseif ($h.Bytes -ge 1GB) { '{0:N1} GB' -f ($h.Bytes/1GB) }
                 elseif ($h.Bytes -ge 1MB) { '{0:N1} MB' -f ($h.Bytes/1MB) } else { '{0:N1} KB' -f ($h.Bytes/1KB) }
-            $details.BackupDaily.Text=if ($p.Enabled -and $p.Daily) { $p.At+' local time' } else { 'Off' }
-            $details.FolderHint.Text=if ($h.Verified -and !$h.Icon) { 'qBittorrent  (default icon)' } else { 'qBittorrent' }
+            $details.BackupDaily.Text=if ($p.Enabled -and $p.Daily) { if ($p.Hours) { 'Every '+$p.Hours+' h' } else { $p.At+' daily' } } else { 'Off' }
+            $details.FolderHint.Text=if ($p.Keep) { 'Encrypted  /  '+@($h.Versions).Count+' saved' } elseif ($h.Verified -and !$h.Icon) { 'qBittorrent  (default icon)' } else { 'qBittorrent' }
             $details.BackupEvents.Text=if (!$p.Enabled) { 'Off' } elseif ($p.Login -and $p.Resume) { 'Sign-in and wake' }
                 elseif ($p.Login) { 'Sign-in' } elseif ($p.Resume) { 'Wake' } else { 'Off' }
+            if ($p.Enabled -and $p.OnExit) { $details.BackupEvents.Text=if ($p.Login -or $p.Resume) { 'Exit + startup events' } else { 'On client exit' } }
         }
         function Run-BackupAction {
             $s=$Shared.Backup.Snapshot
             if (!$s -or $view.Pending) { return }
 
             if ($s.Code -eq 'Running') {
-                $Shared.Backup.Cancel=$true
-                if ($Shared.Backup.Snapshot -and $Shared.Backup.Snapshot.Code -ne 'Running') { $Shared.Backup.Cancel=$false }
+                # Scope cancellation to this job even if a new one begins during the click.
+                $Shared.Backup.Cancel=$s
                 return
             }
             if (!$s.Plan.Enabled) {
@@ -5894,13 +7760,13 @@ function Start-Tray {
             }
             if ($s.Code -in @('Conflict','Drop')) {
                 if ($view.Masked) { return }
-                $changes=$Shared.Backup.Differences
+                $changes=$s.Differences
                 if (!$changes) { Request-Backup 'Run'; return }
                 $note=Get-BackupMessage $s.Code
                 $msg="$note`nUse current files to replace backup copies? Cancel if your profile may be damaged. Files missing from the source stay in the backup."
                 Show-Confirm 'Overwrite conflicting backup?' $msg 'Accept & repair' $true ({
                     if (!$view.Masked -and [object]::ReferenceEquals($s,$Shared.Backup.Snapshot) -and
-                        [object]::ReferenceEquals($changes,$Shared.Backup.Differences)) {
+                        [object]::ReferenceEquals($changes,$s.Differences)) {
                         Request-Backup 'Repair' $s
                     }
                 }.GetNewClosure())
@@ -5934,14 +7800,17 @@ function Start-Tray {
         function Set-SourceChoice([string]$choice) {
             Clear-AdapterChoices
             $view.Choice=$choice
-            foreach ($type in 'Proton','Fixed','File') {
+            foreach ($type in 'Proton','Fixed','File','PIA','PMP') {
                 if ($view.Contrast) { $details['Use'+$type].BorderBrush=Get-Brush '#FFFFFF' -Surface:($choice -ne $type) }
                 $details['Use'+$type].Background=Get-Brush $(if ($choice -eq $type) { '#6846C6' } else { '#312950' })
             }
-            $details.CustomProvider.Visibility=if ($choice -in @('Fixed','File')) { 'Visible' } else { 'Collapsed' }
-            $details.FixedPanel.Visibility=if ($choice -eq 'Fixed') { 'Visible' } else { 'Collapsed' }
+            $details.CustomProvider.Visibility=if ($choice -in @('Fixed','File','PIA','PMP')) { 'Visible' } else { 'Collapsed' }
+            $details.FixedPanel.Visibility=if ($choice -in 'Fixed','PMP') { 'Visible' } else { 'Collapsed' }
             $details.FilePanel.Visibility=if ($choice -eq 'File') { 'Visible' } else { 'Collapsed' }
+            $details.GatewayPanel.Visibility=if ($choice -eq 'PMP') { 'Visible' } else { 'Collapsed' }
             $details.ProviderHelp.Text=switch ($choice) {
+                'PIA' { 'Read the forwarded port from the installed PIA Windows client. Enable port forwarding in PIA and select its active adapter below.' }
+                'PMP' { 'Use only a private VPN gateway on a virtual tunnel. Leave the port blank for dynamic assignment. Never use your home router.' }
                 'Fixed' { 'For a static port reserved by your provider. Change this value whenever your assignment changes.' }
                 'File' { 'Your client or helper must write just the port number after connection and refresh the file before expiry. No scripts are run.' }
                 default { 'Read fresh forwarding leases from the Proton VPN Windows client. Connect to a P2P server with forwarding enabled.' }
@@ -5957,13 +7826,17 @@ function Start-Tray {
             $details.PauseSync.IsChecked=$options.Paused
             $details.AdapterInput.Text=$options.Adapter
             $details.FixedInput.Text=if ($options.FixedPort) { [string]$options.FixedPort } else { '' }
-            $details.FileInput.Text=$options.PortFile
+            $details.FileInput.Text=if ($options.Source -eq 'File') { $options.PortFile } else { '' }
+            $details.Gateway.Text=if ($options.Source -eq 'PMP') { $options.Gateway } else { '' }
+            $details.Rebind.IsChecked=$options.Rebind
+            $details.Restart.IsChecked=$options.Restart
+            $details.Restart.IsEnabled=!$options.ClientPath
             $details.AgeInput.Text=[string]$options.MaxAge
             for ($i=0;$i -lt $guardNames.Count;$i++) { $details[$guardNames[$i]].IsChecked=!($options.Skip -band (1 -shl $i)) }
             $details.GuardScope.IsEnabled=!$details.GuardWhitelist.IsChecked
             if ($view.Masked) {
                 Clear-AdapterChoices
-                foreach ($id in 'AdapterInput','FixedInput','FileInput','AgeInput') { $details[$id].Text='' }
+                foreach ($id in 'AdapterInput','FixedInput','FileInput','AgeInput','Gateway') { $details[$id].Text='' }
             }
             Set-SourceChoice $options.Source
             Switch-Options 'General'
@@ -5974,7 +7847,7 @@ function Start-Tray {
             $details.Preferences.IsEnabled=$details.SettingsActions.IsEnabled=$details.Settings.IsEnabled=$false
             $details.Feedback.Foreground=Get-Brush '#C5B7FF'
             $details.Feedback.Text='Checking on this PC...'
-            $Shared.Request=$request
+            $Shared.Commands.Enqueue($request)
             $null=$Shared.Wake.Set()
         }
         function Request-Settings([string]$action) {
@@ -5997,22 +7870,24 @@ function Start-Tray {
                 Interval=$details.IntervalInput.Text.Trim(); Hide=[bool]$details.StartPrivate.IsChecked
                 Motion=[bool]$details.Motion.IsChecked; Alerts=[bool]$details.Alerts.IsChecked
                 Source=$view.Choice; Adapter=$details.AdapterInput.Text.Trim(); FixedPort=$details.FixedInput.Text.Trim()
-                PortFile=$details.FileInput.Text.Trim(); MaxAge=$details.AgeInput.Text.Trim()
+                Restart=[bool]$details.Restart.IsChecked;Rebind=[bool]$details.Rebind.IsChecked
+                Gateway=$details.Gateway.Text.Trim(); PortFile=$details.FileInput.Text.Trim(); MaxAge=$details.AgeInput.Text.Trim()
                 Skip=$skip; Paused=[bool]$details.PauseSync.IsChecked
             }
             Submit-Settings $request
         }
         function Receive-Settings {
-            $reply=$Shared.Reply
-            if (!$reply) { return }
-            $Shared.Reply=$null
+            $reply=$null
+            if (!$Shared.Responses.TryDequeue([ref]$reply)) { return }
             $view.Busy=$false
             $details.Preferences.IsEnabled=$details.SettingsActions.IsEnabled=$details.Settings.IsEnabled=$true
             if ($reply.Kind -eq 'Confirm') {
                 if ($view.Page -eq 'Settings' -and !$view.Masked) {
                     $details.Feedback.Text='Review the selected checks before saving.'
                     $approved=$reply.Request
-                    Show-Confirm 'Stop requiring these protections?' $reply.Note 'Disable and save' $true ({
+                    $title=if ($reply.Recovery) { 'Enable these automatic actions?' } else { 'Stop requiring these protections?' }
+                    $actionText=if ($reply.Recovery) { 'Enable and save' } else { 'Disable and save' }
+                    Show-Confirm $title $reply.Note $actionText $true ({
                         Submit-Settings $approved
                     }.GetNewClosure())
                 }
@@ -6314,19 +8189,19 @@ function Start-Tray {
             # A provider symbol is decorative. Never infer connection status,
             # forwarding support or adapter ownership from the adapter name.
             $isProton=$view.Source -eq 'Proton'
-            $knownTunnel=!$view.Masked -and $view.Source -in 'Fixed','File' -and $data.Adapter -and $data.Adapter -eq $Shared.Options.Adapter
+            $knownTunnel=!$view.Masked -and $view.Source -in 'Fixed','File','PIA','PMP' -and $data.Adapter -and $data.Adapter -eq $Shared.Options.Adapter
             $showTunnel=$good -and $knownTunnel
             $adapterKey=if ($knownTunnel) { [PortSyncDesktop.VpnMark]::ForAdapter($data.Adapter) }
                 elseif (!$view.Masked -and $isProton -and $good) { 'Proton' } else { 'Tunnel' }
             $sourceKey=if ($showTunnel) { $adapterKey }
-                elseif ($view.Source -in 'Fixed','File') { $view.Source }
+                elseif ($view.Source -in 'Fixed','File','PIA','PMP') { $view.Source }
                 elseif ($isProton -and !$view.Masked) { 'Proton' } else { 'Tunnel' }
             Set-VpnMark $details.SourceMark $sourceKey
             Set-VpnMark $details.AdapterMark $adapterKey
             $quick=$good -and !$view.Masked -and ($isProton -or $showTunnel)
             Set-VpnMark $popup.QuickMark $(if ($quick) { $sourceKey } else { 'Tunnel' })
             $popup.QuickMark.Visibility=if ($quick) { 'Visible' } else { 'Collapsed' }
-            $details.SourceLabel.Text=if ($showTunnel) { $data.Adapter } else { switch ($sourceKey) { 'Fixed' { 'Fixed port' } 'File' { 'Port file' } 'Proton' { 'Proton VPN' } default { 'Port sync' } } }
+            $details.SourceLabel.Text=if ($showTunnel) { $data.Adapter } else { switch ($sourceKey) { 'Fixed' { 'Fixed port' } 'File' { 'Port file' } 'PIA' { 'PIA' } 'PMP' { 'NAT-PMP' } 'Proton' { 'Proton VPN' } default { 'Port sync' } } }
             $summary=$data.Summary
             $reason=$data.Status
             $tip=$data.Tip
@@ -6363,7 +8238,7 @@ function Start-Tray {
             $details.ForwardedCopy.IsEnabled = $canCopyFwd
             $details.ForwardedCopy.ToolTip = if ($canCopyFwd) { 'Click port to copy' } else { $null }
             $fwdCopied = $copiedNow -and $canCopyFwd -and $view.CopiedSlot -eq 'Forwarded' -and $view.CopiedValue -ceq $view.ForwardedValue
-            $details.ForwardedCaption.Text = if ($fwdCopied) { 'Copied!' } elseif ($showTunnel) { if ($view.Source -eq 'File') { 'Port file' } else { 'Fixed port' } } elseif ($view.Source -in @('Fixed','File')) { 'Target port' } else { 'Forwarded port' }
+            $details.ForwardedCaption.Text = if ($fwdCopied) { 'Copied!' } elseif ($showTunnel) { switch ($view.Source) { 'File' { 'Port file' } 'PMP' { 'NAT-PMP' } 'PIA' { 'PIA client' } default { 'Fixed port' } } } elseif ($view.Source -in @('Fixed','File','PIA','PMP')) { 'Target port' } else { 'Forwarded port' }
             $details.ForwardedCaption.Foreground = if ($fwdCopied) { $mintBrush } else { $metaBrush }
             $details.ListeningCopy.IsEnabled = $canCopyLst
             $details.ListeningCopy.ToolTip = if ($canCopyLst) { 'Click port to copy (Ctrl+C)' } else { $null }
@@ -6404,8 +8279,8 @@ function Start-Tray {
             $popup = New-Panel $true
             $details = New-Panel $false
             $menu = New-TrayMenu
-            foreach ($source in 'Proton','Fixed','File') {
-                Set-VpnMark $details[$source+'ChoiceMark'] $source
+            foreach ($source in 'Proton','Fixed','File','PIA','PMP') {
+                Set-VpnMark $details[$source+'ChoiceMark'] $(if ($source -eq 'PIA') { 'Pia' } elseif ($source -eq 'PMP') { 'Tunnel' } else { $source })
             }
             Set-VpnMark $details.PreviewMark 'Tunnel'
             if ($view.Contrast) {
@@ -6448,7 +8323,7 @@ function Start-Tray {
                 # resample process counters. Revisit on new data or shutdown.
                 if ($Shared.Ready -and !$view.Good -and !$view.WarningStep -and !$view.Pending -and
                     !$details.Window.IsVisible -and !$popup.Window.IsVisible -and !$menu.Window.IsVisible -and
-                    !$Shared.Backup.Failed -and !$Shared.Backup.Reply -and
+                    !$Shared.Backup.Failed -and $Shared.Backup.Responses.IsEmpty -and
                     [object]::ReferenceEquals($Shared.Snapshot,$view.Previous) -and
                     [object]::ReferenceEquals($Shared.Backup.Snapshot,$view.LastBackup) -and
                     $view.BackupCode -in @('Off','New','Healthy') -and
@@ -6521,6 +8396,7 @@ function Test-OptionChange {
     # Verify the listener and the selected local access policy before saving.
     # Do not send the saved login, change qBittorrent or require a VPN lease here.
     $candidate=New-LocalSession $Next.Port $Next.Address
+    $candidate.Pin=$Next
     $candidate.Skip=$Next.Skip
     try { Invoke-LocalApi $candidate 'app/preferences' -Probe }
     finally { Close-LocalSession $candidate }
@@ -6538,7 +8414,8 @@ function Invoke-SettingsRequest {
                 if ($Request.Address -cne $options.Address -or [string]$Request.Port -cne [string]$options.Port) {
                     Stop-Sync 'Use the saved Web UI address and port to update your login. For a new endpoint and login together, run -Install.'
                 }
-                $protected=Get-SetupLogin $options.Port $options $Request
+                $credential=[Management.Automation.PSCredential]::new($Request.User,$Request.Secret)
+                $protected=Get-SetupLogin $options.Port $options $credential
                 $current=(Read-Login $Paths -HeaderOnly).Options
                 if ((Get-ProfileHeader $current) -cne (Get-ProfileHeader $options)) { Stop-Sync 'Settings have changed. Restart the watcher.' }
                 Write-ProtectedProfile $Paths $protected
@@ -6558,7 +8435,7 @@ function Invoke-SettingsRequest {
         if ($Worker.Blocked) { Stop-Sync 'Update the Web UI login in General before saving other settings.' }
         if ($Request.Action -eq 'Detect') {
             $port=(New-WatcherOptions $Request.Port).Port
-            $found=Get-WebListener $port
+            $found=Get-WebListener $port $Worker.Options
             return @{Kind='Detected'; Address=$found.Address; Note='Found qBittorrent. Review the address and save to apply it.'}
         }
         if ($Request.Action -ne 'Save') { Stop-Sync 'Unknown settings action.' }
@@ -6577,8 +8454,18 @@ function Invoke-SettingsRequest {
             $proposed.Approved=$newlySkipped
             return @{Kind='Confirm';Note=(Get-ProtectionNotice $newlySkipped);Request=$proposed}
         }
+        $consent=@()
+        if ($next.Source -eq 'PMP' -and ($current.Source -ne 'PMP' -or $current.Gateway -ne $next.Gateway -or $current.Adapter -ne $next.Adapter -or $current.FixedPort -ne $next.FixedPort)) {
+            $consent+='This requests inbound TCP and UDP forwarding. Only use your VPN tunnel and its private gateway. Mappings can persist until the gateway expires them.'
+        }
+        if ($next.Restart -and !$current.Restart) { $consent+='After a sustained disconnect the watcher may close and reopen qBittorrent. Transfers will be interrupted.' }
+        if ($next.Rebind -and !$current.Rebind) { $consent+='When a bound IPv4 address becomes stale, the watcher can replace it with the selected VPN address. It will never switch interfaces.' }
+        if ($consent.Count -and !$Request['RecoveryApproved']) {
+            $proposed=$Request.Clone(); $proposed.RecoveryApproved=$true
+            return @{Kind='Confirm';Recovery=$true;Note=($consent -join ' ');Request=$proposed}
+        }
         $changed=$false
-        foreach ($key in 'Port','Address','Source','Adapter','FixedPort','PortFile','MaxAge','Skip','Paused') {
+        foreach ($key in 'Port','Address','Source','Adapter','FixedPort','PortFile','Gateway','MaxAge','Skip','Paused','Rebind','Restart') {
             if ($current[$key] -cne $next[$key]) { $changed=$true; break }
         }
         Test-OptionChange $current $next
@@ -6624,9 +8511,15 @@ function Invoke-TrayWatcher {
         $manual=$false
         while (!$Stop.WaitOne(0) -and !$tray.Task.IsCompleted) {
             $duration=[Diagnostics.Stopwatch]::StartNew()
-            $message = Invoke-WatchCycle $Worker $Paths $Port
-            if ($message -cne 'Port verified.') { $Worker.Peer=$null }
-            elseif ($manual) { $Worker.Peer=Get-PeerSample $Worker.Session $Worker.Listening }
+            $message = Invoke-WatchCycle $Worker $Paths $Port $Stop
+            if ($message -cne 'Port verified.') {
+                $Worker.Peer=$null
+                if ($Worker['RestartPolicy']) { $Worker.RestartPolicy.Interrupt() }
+            }
+            elseif ($manual) {
+                $Worker.Peer=Get-PeerSample $Worker.Session $Worker.Listening
+                $Worker.Peer.Inbound=Get-InboundEvidence $Worker
+            }
             elseif ($Worker.Peer -and $Worker.Peer.Port -ne $Worker.Listening) { $Worker.Peer=$null }
             $tray.UI.Blocked=$Worker.Blocked
             $duration.Stop()
@@ -6643,9 +8536,16 @@ function Invoke-TrayWatcher {
                 $wait=[int][math]::Max([long]0,($Worker.Delay*1000L - $elapsed.ElapsedMilliseconds))
                 $trigger=[Threading.WaitHandle]::WaitAny($handles,$wait)
                 if ($trigger -eq 0 -or $trigger -eq [Threading.WaitHandle]::WaitTimeout) { break }
-                $request=if ($trigger -eq 1) { $tray.UI.Request }
+                $request=$null
+                if ($trigger -eq 1 -and $tray.UI.ContainsKey('Commands')) {
+                    $null=$tray.UI.Commands.TryDequeue([ref]$request)
+                }
                 if (!$request) {
                     $check=$trigger -eq 1 -and $tray.UI['Checking']
+                    if ($trigger -eq 2) {
+                        $Worker.Tunnel.Native=$null
+                        if ($Worker['RestartPolicy']) { $Worker.RestartPolicy.Interrupt() }
+                    }
                     if ($check -or $trigger -eq 2) {
                         if (Test-QuickSync $Worker) {
                             # Skip only the match cache. The same worker still checks
@@ -6659,9 +8559,8 @@ function Invoke-TrayWatcher {
                     }
                     continue
                 }
-                $tray.UI.Request=$null
                 # The UI can enqueue a settings edit and a check in one wake.
-                if ($tray.UI['Checking']) { $null=$wake.Set() }
+                if ($tray.UI['Checking'] -or !$tray.UI.Commands.IsEmpty) { $null=$wake.Set() }
                 $reply=Invoke-SettingsRequest $Paths $Worker $request
                 if ($reply.Kind -eq 'Saved') {
                     $tray.UI.Options=$Worker.Options.Clone()
@@ -6674,11 +8573,12 @@ function Invoke-TrayWatcher {
                         $tray.UI.Snapshot=New-TraySnapshot $Worker $message $Port
                     }
                 }
-                $tray.UI.Reply=$reply
+                $tray.UI.Responses.Enqueue($reply)
                 if ($reply.Kind -eq 'Saved' -and $reply.Changed) { break }
             }
         }
     } catch {
+        if ('PortSyncLocal.Diagnostics' -as [type]) { [PortSyncLocal.Diagnostics]::Record('Tray',$_.Exception) }
         if (!$Worker.Blocked) { Set-WatchState $Worker $Paths 'Tray or watcher error. Check the installation.' }
         throw
     } finally {
@@ -6763,7 +8663,7 @@ function Build-DesktopHost {
         finally { $memory.Dispose() }
         [IO.File]::Copy($ico,$icon)
         $iconLock=[PortSyncBackup.CopyJob]::OpenPrivate($icon,$false)
-        if ($csHash -cne 'B1519882AE64161D1D12A6315287A52AADA7D2A9CEB87FBF32819327C77AEECD' -or
+        if ($csHash -cne '1979FD7567D6D42CDFB5C9967D80F11A0B082747EDA4179A78BA2BD406B67ECE' -or
             (Get-FileHash -InputStream $iconLock -Algorithm SHA256).Hash -cne 'BB78A3AA49DF47A042F31DDF6FE7E2AA1DA9C5CCDE1A01EAF7BFBCD2BB7DC8CA') {
             Stop-Sync 'The desktop host source or icon does not match this release. Download the complete ZIP again.'
         }
@@ -6794,11 +8694,15 @@ function Build-DesktopHost {
         $test=Start-Process -FilePath $out -WorkingDirectory $build -ArgumentList '-CheckHost' -PassThru
         try {
             if (!$test.WaitForExit(30000)) { Stop-Sync 'Desktop host preflight took over 30 seconds. Check application control policies.' }
+            if ($test.ExitCode -eq 4) { Stop-Sync 'Desktop host refused elevated preflight (code 4). Use a regular Windows account.' }
+            if ($test.ExitCode -eq 10) { Stop-Sync 'Desktop host could not find its script (code 10). Extract all files and check antivirus quarantine.' }
+            if ($test.ExitCode -eq 8) { Stop-Sync 'Desktop preflight found an unsafe script path. Check file links and folder length.' }
+            if ($test.ExitCode -eq 9) { Stop-Sync 'PowerShell language policy prevents running qBitKeep. Contact your administrator.' }
             if ($test.ExitCode -eq 7) {
                 Stop-Sync 'The host could not load PowerShell, WPF or Windows networking commands. Check script policy and Windows components, or use -WatcherHost PowerShell.'
             }
             if ($test.ExitCode -ne 0) {
-                Stop-Sync 'Desktop host preflight failed. Check Windows PowerShell 5.1 or use -WatcherHost PowerShell.'
+                Stop-Sync "Desktop preflight failed (code $($test.ExitCode)). See docs/guide.md or use -WatcherHost PowerShell."
             }
         } finally { $test.Dispose() }
         $memory=[IO.MemoryStream]::new()
@@ -6810,9 +8714,10 @@ function Build-DesktopHost {
         foreach ($lock in $hostLock,$scriptLock,$sourceLock,$iconLock) { if ($lock) { $lock.Dispose() } }
         try {
             if ($folder) {
-                try { foreach ($part in $file,$icon,$check,$out) { if ([IO.File]::Exists($part)) { [IO.File]::Delete($part) } } }
+                try { foreach ($part in $file,$icon,$check,$out) { if ([IO.File]::Exists($part)) { [PortSyncBackup.CopyJob]::Cleanup($part) } } }
                 finally { $folder.Dispose() }
-                [IO.Directory]::Delete($build)
+                try { [IO.Directory]::Delete($build) }
+                catch { [PortSyncLocal.Diagnostics]::Record('Cleanup',$_.Exception) }
             }
         } finally { if ($guard) { $guard.Dispose() } }
     }
@@ -6837,9 +8742,14 @@ function Test-StartupLink {
 
 function Assert-InstallPaths {
     param($Paths)
+    Initialize-BackupEngine
     $installFiles=@($Paths.Root,$Paths.Script,$Paths.Profile,$Paths.State,$Paths.Shortcut)
     if ($Paths.ContainsKey('Desktop')) { $installFiles+=$Paths.Desktop }
     foreach ($file in $installFiles) {
+        if ($file -ne $Paths.Root -and [IO.Directory]::Exists([IO.Path]::GetDirectoryName($file))) {
+            [PortSyncBackup.CopyJob]::CheckPrivateFile($file)
+            if ([IO.File]::Exists($file)) { [PortSyncBackup.CopyJob]::OpenShared($file).Dispose() }
+        }
         if ((Test-Path -LiteralPath $file) -and
             ([IO.File]::GetAttributes($file) -band [IO.FileAttributes]::ReparsePoint)) {
             Stop-Sync 'Unexpected link in the install folder. Check the paths manually.'
@@ -6945,6 +8855,7 @@ function Wait-TrayReady {
     while ($timer.Elapsed.TotalSeconds -le 25) {
         try { $last = Get-WatchState $Paths }
         catch [IO.IOException] { Start-Sleep -Milliseconds 250; continue }
+        if ($last -match '^(Login rejected\. )?Host exit [0-9]+\.') { Stop-Sync $last }
         if ($last -like 'Tray or watcher error.*' -or $last -like 'Cannot open the saved login.*') { return $false }
         if ($last -and $last -notin @('Starting.','Login rejected. Starting.') -and (Test-Watcher $Paths)) { return $true }
         Start-Sleep -Milliseconds 250
@@ -7011,7 +8922,7 @@ function Install-Watcher {
             if ([IO.FileInfo]::new($file).Length -gt 1048576) {
                 Stop-Sync 'Unexpected file size in the installation. Check the existing files.'
             }
-            $backup[$file] = [IO.File]::ReadAllBytes($file)
+            $backup[$file] = [PortSyncBackup.CopyJob]::ReadPrivate($file,1MB)
         }
     }
     Stop-Watcher $Paths
@@ -7023,22 +8934,22 @@ function Install-Watcher {
         $stage='copying the script'
         $null = [IO.Directory]::CreateDirectory($Paths.Root)
         if ([IO.Path]::GetFullPath($Source) -ine [IO.Path]::GetFullPath($Paths.Script)) {
-            Copy-Item -LiteralPath $Source -Destination $Paths.Script -Force -ErrorAction Stop
+            [PortSyncBackup.CopyJob]::WritePrivateAtomic($Paths.Script,[PortSyncBackup.CopyJob]::ReadPrivate($Source,1MB))
         }
         $launchArgs=Get-LaunchArguments $Paths
         if ($useDesktop) {
             $stage='installing the desktop host'
             if ((Get-FileHash -LiteralPath $Paths.Script).Hash -cne $compiled.Hash) { Stop-Sync 'Script changed during setup.' }
-            [IO.File]::WriteAllBytes($Paths.Desktop,$compiled.Bytes)
+            [PortSyncBackup.CopyJob]::WritePrivateAtomic($Paths.Desktop,$compiled.Bytes)
             $shellPath=$Paths.Desktop
             $launchArgs='-Auto'
         } elseif ($wasDesktop -and [IO.File]::Exists($Paths.Desktop)) { [IO.File]::Delete($Paths.Desktop) }
         $stage='saving the profile'
-        if (!$KeepLogin) { [IO.File]::WriteAllBytes($Paths.Profile, $blob) }
+        if (!$KeepLogin) { [PortSyncBackup.CopyJob]::WritePrivateAtomic($Paths.Profile, $blob) }
         elseif ($Changes.Count) { Set-ProfileOptions $Paths $current $next }
         $stage='writing startup state'
         $initial=if ($keepBlocked) { 'Login rejected. Starting.' } else { 'Starting.' }
-        [IO.File]::WriteAllText($Paths.State,$initial)
+        [PortSyncBackup.CopyJob]::WritePrivateAtomic($Paths.State,[Text.Encoding]::UTF8.GetBytes($initial))
         $stage='updating the shortcut'
         Write-StartupLink $Paths $shellPath
         $stage=if ($useDesktop) { 'starting the desktop host' } else { 'starting PowerShell' }
@@ -7047,6 +8958,7 @@ function Install-Watcher {
         if (!(Wait-TrayReady $Paths)) { Stop-Sync 'Launch unconfirmed.' }
     } catch {
         $kind=$_.Exception.GetBaseException().GetType().Name
+        if ($_.Exception.Data['PortSync'] -and $_.Exception.Message -match '(Host exit [0-9]+)\.') { $kind=$Matches[1] }
         Stop-Watcher $Paths
         if ($useDesktop) { Wait-DesktopExit $Paths }
         # A rejection found during an upgrade must still block the same login
@@ -7054,7 +8966,7 @@ function Install-Watcher {
         $rejected = $KeepLogin -and ((Get-WatchState $Paths) -like 'Login rejected.*')
         foreach ($file in $files) {
             if ($file -eq $Paths.State -and $rejected) { continue }
-            if ($backup.ContainsKey($file)) { [IO.File]::WriteAllBytes($file,$backup[$file]) }
+            if ($backup.ContainsKey($file)) { [PortSyncBackup.CopyJob]::WritePrivateAtomic($file,$backup[$file]) }
             elseif ([IO.File]::Exists($file)) { [IO.File]::Delete($file) }
         }
         if ($backup.Count) {
@@ -7092,10 +9004,12 @@ function Start-SetupMenu($Source) {
     Write-Host '3   Upgrade and keep the current login and settings'
     Write-Host '4   Install with a fixed port from your VPN provider'
     Write-Host '5   Install with a local port file from your VPN client or helper'
+    Write-Host '6   Install with Private Internet Access (piactl)'
+    Write-Host '7   Install with NAT-PMP through a virtual VPN adapter'
     Write-Host 'Q   Quit'
     Write-Host 'For a VM or a different Web UI address, see docs/guide.md.'
     $choice=Read-Host 'Choose an option'
-    if ($choice -notin @('1','2','3','4','5')) { return }
+    if ($choice -notin @('1','2','3','4','5','6','7')) { return }
     $locations=Get-StartupPaths
     if ($choice -eq '3') {
         Install-Watcher $locations 0 $Source -KeepLogin
@@ -7112,7 +9026,11 @@ function Start-SetupMenu($Source) {
     } else {
         Write-Host 'Connect the VPN and bind qBittorrent to the same VPN adapter. Enable the Web UI on 127.0.0.1.'
         $name=Read-Host 'Exact Windows VPN adapter name'
-        if ($choice -eq '4') {
+        if ($choice -eq '6') { $changes=@{Source='PIA';Adapter=$name} }
+        elseif ($choice -eq '7') {
+            Write-Warning 'Requests incoming TCP and UDP mappings on the selected VPN gateway. Never select your LAN or home router.'
+            $changes=@{Source='PMP';Adapter=$name;Gateway=(Read-Host 'Private VPN gateway IPv4');FixedPort=(Read-Host 'Requested port (Enter for dynamic assignment)')}
+        } elseif ($choice -eq '4') {
             $changes=@{Source='Fixed';Adapter=$name;FixedPort=(Read-Host 'Forwarded port reserved with the VPN provider')}
         } else {
             Write-Host 'The helper must refresh the file after connection and at least once every 120 seconds.'
@@ -7137,7 +9055,7 @@ if ($MyInvocation.InvocationName -ne '.') {
             Assert-TrayLayout
             Initialize-BackupEngine
             Initialize-TrayGraphics
-            $null=Get-Command Get-NetTCPConnection -ErrorAction Stop
+            $null=Get-Command Get-NetTCPConnection,Get-NetAdapter,Get-CimInstance -ErrorAction Stop
             return 'Host ready'
         }
         if ($PSCmdlet.ParameterSetName -in @('Install','Upgrade','Status','Remove','Auto')) {
@@ -7147,9 +9065,19 @@ if ($MyInvocation.InvocationName -ne '.') {
             if ($PSBoundParameters.ContainsKey('WebUiAddress')) { $changes.Address=$WebUiAddress }
             if ($PSBoundParameters.ContainsKey('PollSeconds')) { $changes.Interval=$PollSeconds }
             if ($Install) {
-                if ($BackupOnly -and ($VpnAdapter -or $ForwardedPort -or $PortFile -or $SkipCheck)) { Stop-Sync 'Backups only needs no VPN or security exceptions.' }
+                if ($BackupOnly -and ($ClientPath -or $NativeSource -or $VpnGateway -or $VpnAdapter -or $ForwardedPort -or $PortFile -or $SkipCheck)) { Stop-Sync 'Backups only needs no VPN or security exceptions.' }
                 if ($BackupOnly) { $changes.Source='Backups' }
+                elseif ($NativeSource) {
+                    if ($PortFile -or ($NativeSource -eq 'PIA' -and ($VpnGateway -or $ForwardedPort))) { Stop-Sync 'Conflicting provider options.' }
+                    $changes+=@{Source=$NativeSource;Adapter=$VpnAdapter;FixedPort=$ForwardedPort;Gateway=$VpnGateway}
+                } elseif ($VpnGateway) { Stop-Sync 'Use -NativeSource PMP with the private VPN gateway.' }
                 else { $changes+=(Get-PortSourceOptions $VpnAdapter $ForwardedPort $PortFile $PortFileMaxAge) }
+                if ($ClientPath) {
+                    $changes.ClientPath=$ClientPath
+                    $changes.ClientHash=Get-ClientPin $ClientPath
+                    Write-Warning "Verify this executable before trusting it with Web UI credentials. SHA-256 $($changes.ClientHash)"
+                    if ((Read-Host 'Type TRUST to pin this local client') -cne 'TRUST') { Stop-Sync 'Portable installation cancelled.' }
+                }
                 if ($SkipCheck) {
                     $mask=0
                     $bits=@{TorrentUPnP=1;WebUPnP=2;ReverseProxy=4;Clickjacking=8;WebUIWhitelist=16;WhitelistScope=32;CSRF=64;HostHeader=128;LocalLogin=256}

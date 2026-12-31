@@ -592,6 +592,32 @@
                 <TextBlock Name="RestorePaths" TextWrapping="Wrap" LineHeight="19" Margin="0,6,0,0" Foreground="#DCD8EC" FontSize="13"/>
               </StackPanel>
             </Border>
+            <Border Background="#1D1932" CornerRadius="12" Padding="17,15" Margin="0,12,0,0">
+              <StackPanel>
+                <DockPanel>
+                  <Path Style="{StaticResource Line}" Data="M6,10 V7 A6,6 0 0 1 18,7 V10 M4,10 H20 V22 H4 Z M12,15 V17" Width="17" Height="17" Stretch="Uniform" Stroke="#79ECCD" Margin="0,0,10,0"/>
+                  <TextBlock FontSize="15" FontWeight="SemiBold" Text="Restore point"/>
+                </DockPanel>
+                <StackPanel Name="HistoryPanel">
+                  <ListBox Name="Snapshots" AutomationProperties.Name="Restore points" MaxHeight="118" Margin="0,10,0,0" Padding="4" Background="#151228" Foreground="#ECE6FF" BorderBrush="#493E6A" ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                    <ListBox.ItemContainerStyle><Style TargetType="ListBoxItem"><Setter Property="Padding" Value="8,6"/><Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ListBoxItem">
+                      <Border Name="Item" Padding="{TemplateBinding Padding}" CornerRadius="5" Background="Transparent"><ContentPresenter/></Border>
+                      <ControlTemplate.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Item" Property="Background" Value="#322A50"/></Trigger>
+                      <Trigger Property="IsSelected" Value="True"><Setter TargetName="Item" Property="Background" Value="#6846C6"/></Trigger></ControlTemplate.Triggers>
+                    </ControlTemplate></Setter.Value></Setter></Style></ListBox.ItemContainerStyle>
+                  </ListBox>
+                  <StackPanel Name="ExternalPanel">
+                    <TextBlock FontSize="12.5" Foreground="#C3BADA" LineHeight="18" TextWrapping="Wrap" Margin="0,6,0,5" Text="Enter a trusted .qbk file path and the original passphrase. Close qBittorrent first."/>
+                    <DockPanel>
+                      <Button Name="BrowseSnapshot" DockPanel.Dock="Right" Content="Browse" AutomationProperties.Name="Choose encrypted snapshot" Style="{StaticResource Secondary}" Padding="12,0" Margin="8,0,0,0" Height="34"/>
+                      <TextBox Name="ImportFile" MaxLength="248" AutomationProperties.Name="Path to encrypted backup" Style="{StaticResource SettingInput}"/>
+                    </DockPanel>
+                    <PasswordBox Name="ImportKey" MaxLength="256" AutomationProperties.Name="Recovery passphrase" Background="#141226" Foreground="#F0EDFF" BorderBrush="#534582" BorderThickness="1" Padding="10,0" Height="36" VerticalContentAlignment="Center" Margin="0,5,0,3"/>
+                  </StackPanel>
+                </StackPanel>
+                <TextBlock Name="HistoryHint" FontSize="12.5" Margin="0,6,0,0" Foreground="#C3BADA" TextWrapping="Wrap"/>
+              </StackPanel>
+            </Border>
             <Border Background="#1D1932" CornerRadius="10" Margin="0,12,0,12" Padding="16,14">
               <StackPanel>
                 <TextBlock FontSize="15" FontWeight="SemiBold" Text="Choose what to restore"/>
@@ -638,6 +664,11 @@
                 </DockPanel>
                 <TextBlock Name="PeerLabel" FontWeight="SemiBold" FontSize="15" TextWrapping="Wrap"/>
                 <TextBlock Name="PeerHint" Foreground="#C4BDDD" FontSize="13" LineHeight="18" TextWrapping="Wrap" Margin="0,3,0,0"/>
+                <Button Name="ExternalGuide" HorizontalAlignment="Left" Margin="0,9,0,0" Style="{StaticResource Secondary}" Content="Check from another network" Height="32" Padding="12,0"/>
+                <StackPanel Name="ExternalSteps" Visibility="Collapsed">
+                  <TextBlock Name="ExternalPort" FontWeight="SemiBold" Foreground="#79ECCD" Margin="0,12,0,0"/>
+                  <TextBlock FontSize="12.5" Foreground="#C3BADA" LineHeight="18" TextWrapping="Wrap" Margin="0,6,0,5" Text="Use a second device outside your VPN. Test only your own VPN exit address and the TCP port above. A third-party checker can record both. See the guide for a Windows command. qBitKeep sends nothing to a test service."/>
+                </StackPanel>
                 <TextBlock Text="BACKUPS" Foreground="#B8A3FF" FontWeight="SemiBold" FontSize="11.5" Margin="0,14,0,4"/>
                 <TextBlock Name="HealthBackup" TextWrapping="Wrap" LineHeight="20" FontSize="14"/>
               </StackPanel>
@@ -701,6 +732,13 @@
                 </StackPanel>
               </Grid>
             </Border>
+            <Border Name="CleanupPanel" Visibility="Collapsed" Background="#1D1932" BorderBrush="#40355F" BorderThickness="1" CornerRadius="10" Padding="15,12" Margin="0,12,0,0">
+              <StackPanel>
+                <TextBlock Text="Snapshot cleanup" FontWeight="SemiBold" FontSize="14" Foreground="#FAF9FF"/>
+                <TextBlock Name="CleanupNote" TextWrapping="Wrap" Margin="0,4,0,0" Foreground="#D6D0EB" LineHeight="19" FontSize="13"/>
+                <Button Name="KeepOffline" Content="Keep online copies" HorizontalAlignment="Left" Style="{StaticResource Secondary}" Margin="0,10,0,0" Height="34"/>
+              </StackPanel>
+            </Border>
             <Border Background="#1D1932" CornerRadius="10" Padding="12,15" Margin="0,12,0,0">
               <UniformGrid Rows="1">
                 <StackPanel><TextBlock Style="{StaticResource Meta}" Text="Files verified"/><TextBlock Name="TotalFiles" FontWeight="SemiBold" Style="{StaticResource Time}" FontSize="20"/></StackPanel>
@@ -723,7 +761,7 @@
                 <TextBlock Style="{StaticResource Field}" Margin="28,0,14,0" Text="SHA-256 verified" Grid.Row="1"/>
                 <TextBlock Name="BackupVerified" Style="{StaticResource Value}" Grid.Row="1" Grid.Column="1"/>
                 <Path Grid.Row="2" Style="{StaticResource Line}" Width="17" Height="17" Stretch="Uniform" Stroke="#BFA8FA" HorizontalAlignment="Left" Data="M3,5 H21 V21 H3 Z M3,10 H21 M8,2 V8 M16,2 V8 M7,15 H12"/>
-                <TextBlock Style="{StaticResource Field}" Margin="28,0,14,0" Text="Daily schedule" Grid.Row="2"/>
+                <TextBlock Style="{StaticResource Field}" Margin="28,0,14,0" Text="Schedule" Grid.Row="2"/>
                 <TextBlock Name="BackupDaily" Style="{StaticResource Value}" Grid.Row="2" Grid.Column="1"/>
                 <Path Grid.Row="3" Style="{StaticResource Line}" Width="17" Height="17" Stretch="Uniform" Stroke="#BFA8FA" HorizontalAlignment="Left" Data="M14,2 L4,14 H11 L10,22 20,10 H13 Z"/>
                 <TextBlock Style="{StaticResource Field}" Margin="28,0,14,0" Text="Extra checks" Grid.Row="3"/>
@@ -756,17 +794,17 @@
                 <DockPanel Margin="0,6,0,0">
                   <TextBlock DockPanel.Dock="Left" Width="92" FontSize="13" Foreground="#CFC9E6" VerticalAlignment="Center" Text="Settings"/>
                   <Button DockPanel.Dock="Right" Name="PickRoaming" Style="{StaticResource Quiet}" MinWidth="66" Height="34" Margin="6,0,0,0" Content="Browse" AutomationProperties.Name="Choose Settings folder"/>
-                  <TextBox Style="{StaticResource SettingInput}" Name="Roaming" Margin="0" FontSize="13" AutomationProperties.Name="Settings folder"/>
+                  <TextBox Style="{StaticResource SettingInput}" Name="Roaming" MaxLength="248" Margin="0" FontSize="13" AutomationProperties.Name="Settings folder"/>
                 </DockPanel>
                 <DockPanel Margin="0,6,0,0">
                   <TextBlock DockPanel.Dock="Left" Width="92" FontSize="13" Foreground="#CFC9E6" VerticalAlignment="Center" Text="Data"/>
                   <Button DockPanel.Dock="Right" Name="PickLocal" Style="{StaticResource Quiet}" MinWidth="66" Height="34" Margin="6,0,0,0" Content="Browse" AutomationProperties.Name="Choose Data folder"/>
-                  <TextBox Style="{StaticResource SettingInput}" Name="Local" Margin="0" FontSize="13" AutomationProperties.Name="Data folder"/>
+                  <TextBox Style="{StaticResource SettingInput}" Name="Local" MaxLength="248" Margin="0" FontSize="13" AutomationProperties.Name="Data folder"/>
                 </DockPanel>
                 <DockPanel Margin="0,6,0,0">
                   <TextBlock DockPanel.Dock="Left" Width="92" FontSize="13" Foreground="#CFC9E6" VerticalAlignment="Center" Text="Destination"/>
                   <Button DockPanel.Dock="Right" Name="PickFolder" Style="{StaticResource Quiet}" MinWidth="66" Height="34" Margin="6,0,0,0" Content="Browse" AutomationProperties.Name="Choose a local or synchronized destination"/>
-                  <TextBox Style="{StaticResource SettingInput}" Name="Folder" Margin="0" FontSize="13" AutomationProperties.Name="Backup destination"/>
+                  <TextBox Style="{StaticResource SettingInput}" Name="Folder" MaxLength="248" Margin="0" FontSize="13" AutomationProperties.Name="Backup destination"/>
                 </DockPanel>
                 <UniformGrid Rows="1" Margin="92,6,0,0">
                   <Button Name="ChooseProtonDrive" Content="Proton Drive" Style="{StaticResource Quiet}" Height="30" FontSize="12.5"/>
@@ -780,12 +818,21 @@
               <StackPanel>
                 <TextBlock Text="Check for changes" FontWeight="SemiBold" Margin="0,0,0,8"/>
                 <DockPanel>
-                  <CheckBox Name="Daily" DockPanel.Dock="Left" Style="{StaticResource Option}" Content="Daily at"/>
+                  <CheckBox Name="Daily" DockPanel.Dock="Left" Style="{StaticResource Option}" Content="Start at"/>
                   <TextBox Name="At" DockPanel.Dock="Left" Width="74" MaxLength="16" Style="{StaticResource SettingInput}" Margin="9,0,14,0" AutomationProperties.Name="Daily time in 24-hour format"/>
                   <CheckBox Name="Login" DockPanel.Dock="Left" Style="{StaticResource Option}" Content="At sign-in" Margin="4,0,16,0"/>
                   <CheckBox Name="Resume" Style="{StaticResource Option}" Content="On wake"/>
                 </DockPanel>
                 <Border Height="1" Background="#2E2849" Margin="0,12,0,10"/>
+                <DockPanel>
+                  <CheckBox DockPanel.Dock="Right" Name="OnExit" Style="{StaticResource Option}" Content="On client exit" Margin="12,0,0,0"/>
+                  <TextBlock DockPanel.Dock="Left" VerticalAlignment="Center" Text="Repeat every (hours)" Margin="0,0,10,0"/>
+                  <TextBox Name="Hours" MaxLength="3" AutomationProperties.Name="Repeat interval in hours" Style="{StaticResource SettingInput}"/>
+                </DockPanel>
+                <TextBlock FontSize="12.5" Foreground="#C3BADA" LineHeight="18" TextWrapping="Wrap" Margin="0,6,0,5" Text="Use 1 for hourly, 24 for daily or 168 for weekly from Monday. Clear Start at to disable timed checks."/>
+                <CheckBox Name="Online" Style="{StaticResource Option}" Content="Allow online SQLite snapshots" Margin="0,4,0,0"/>
+                <TextBlock FontSize="12.5" Foreground="#C3BADA" LineHeight="18" TextWrapping="Wrap" Margin="0,6,0,5" Text="Optional for torrents.db. Captures committed changes only. A busy database waits for a clean exit."/>
+                <Border Height="1" Background="#2E2849" Margin="0,8,0,10"/>
                 <TextBlock Text="Include in backup" FontWeight="SemiBold" Margin="0,0,0,6"/>
                 <UniformGrid Columns="2">
                   <CheckBox Name="ConfigFiles" Style="{StaticResource Option}" Content="Settings and categories"/>
@@ -794,6 +841,24 @@
                   <CheckBox Name="PluginFiles" Style="{StaticResource Option}" Content="Search plugins"/>
                   <CheckBox Name="GeoFiles" Style="{StaticResource Option}" Content="GeoIP databases"/>
                 </UniformGrid>
+              </StackPanel>
+            </Border>
+            <Border Background="#1D1932" CornerRadius="12" Padding="17,15" Margin="0,12,0,0">
+              <StackPanel>
+                <DockPanel>
+                  <Path Style="{StaticResource Line}" Data="M6,10 V7 A6,6 0 0 1 18,7 V10 M4,10 H20 V22 H4 Z M12,15 V17" Width="17" Height="17" Stretch="Uniform" Stroke="#79ECCD" Margin="0,0,10,0"/>
+                  <TextBlock FontSize="15" FontWeight="SemiBold" Text="Encrypted history"/>
+                </DockPanel>
+                <UniformGrid Columns="2" Margin="0,12,0,0">
+                  <StackPanel Margin="0,0,7,0"><TextBlock Text="Versions to keep"/><TextBox Name="Keep" MaxLength="2" AutomationProperties.Name="Versions to keep" Style="{StaticResource SettingInput}"/></StackPanel>
+                  <StackPanel Margin="7,0,0,0"><TextBlock Text="Limit (MiB)"/><TextBox Name="Cap" MaxLength="6" AutomationProperties.Name="Storage limit in MiB" Style="{StaticResource SettingInput}"/></StackPanel>
+                </UniformGrid>
+                <TextBlock FontSize="12.5" Foreground="#C3BADA" LineHeight="18" TextWrapping="Wrap" Margin="0,6,0,5" Text="0 versions keeps the regular file copy. Choose 1 to 30 for encrypted snapshots instead. A limit of 0 means unlimited space."/>
+                <TextBlock Text="New recovery passphrase" FontWeight="SemiBold" Margin="0,6,0,0"/>
+                <PasswordBox Name="CreateKey" MaxLength="256" AutomationProperties.Name="New recovery passphrase" Background="#141226" Foreground="#F0EDFF" BorderBrush="#534582" BorderThickness="1" Padding="10,0" Height="36" VerticalContentAlignment="Center" Margin="0,5,0,3"/>
+                <TextBlock Text="Confirm passphrase" FontSize="13" Margin="0,5,0,0"/>
+                <PasswordBox Name="RepeatKey" MaxLength="256" AutomationProperties.Name="Confirm recovery passphrase" Background="#141226" Foreground="#F0EDFF" BorderBrush="#534582" BorderThickness="1" Padding="10,0" Height="36" VerticalContentAlignment="Center" Margin="0,5,0,3"/>
+                <TextBlock FontSize="12.5" Foreground="#C3BADA" LineHeight="18" TextWrapping="Wrap" Margin="0,6,0,5" Text="Use 12 or more characters. Save it outside this PC. Leave both fields empty to keep your key. Old files remain when changing modes or keys."/>
               </StackPanel>
             </Border>
             <TextBlock Margin="2,10,2,0" FontSize="12.5" LineHeight="18" TextWrapping="Wrap" Foreground="#FFDCBA" Text="Settings, RSS and torrent files can contain private URLs and credentials. Downloaded content and qBitKeep logins are excluded."/>
@@ -886,6 +951,14 @@
                       </StackPanel>
                     </Button>
                   </UniformGrid>
+                  <UniformGrid Rows="1" Margin="0,0,0,10">
+                    <Button Name="UsePIA" Style="{StaticResource Secondary}" AutomationProperties.Name="PIA client" Margin="2,0" Height="34" Padding="4,0">
+                      <StackPanel Orientation="Horizontal"><Image Name="PIAChoiceMark" Width="16" Height="16" Margin="0,0,7,0"/><TextBlock Text="PIA client" VerticalAlignment="Center"/></StackPanel>
+                    </Button>
+                    <Button Name="UsePMP" Style="{StaticResource Secondary}" AutomationProperties.Name="NAT-PMP" Margin="2,0" Height="34" Padding="4,0">
+                      <StackPanel Orientation="Horizontal"><Image Name="PMPChoiceMark" Width="16" Height="16" Margin="0,0,7,0"/><TextBlock Text="NAT-PMP" VerticalAlignment="Center"/></StackPanel>
+                    </Button>
+                  </UniformGrid>
                   <TextBlock Name="ProviderHelp" TextWrapping="Wrap" Foreground="#CBC4E1" FontSize="13" LineHeight="19"/>
                   <StackPanel Name="CustomProvider" Visibility="Collapsed">
                     <TextBlock Text="Windows VPN adapter name" FontWeight="SemiBold" FontSize="13" Margin="0,14,0,0"/>
@@ -897,13 +970,14 @@
                     <WrapPanel Name="AdapterChoices" Orientation="Horizontal"/>
                     <TextBlock Name="AdapterList" Visibility="Collapsed" TextWrapping="Wrap" FontSize="12.5" Foreground="#C7B6FF" LineHeight="18" Margin="0,6,0,0"/>
                     <TextBlock Text="Choose your VPN tunnel. Avoid physical network adapters. The watcher checks its name and qBittorrent binding. It cannot verify who operates the adapter." TextWrapping="Wrap" FontSize="12.5" Foreground="#B7AFCF" LineHeight="18" Margin="0,4,0,12"/>
+                    <StackPanel Name="GatewayPanel"><TextBlock Text="VPN gateway IPv4" FontWeight="SemiBold"/><TextBox Name="Gateway" MaxLength="15" AutomationProperties.Name="NAT-PMP VPN gateway" Style="{StaticResource SettingInput}"/></StackPanel>
                     <StackPanel Name="FixedPanel">
-                      <TextBlock Text="Port assigned by your VPN" FontSize="13" FontWeight="SemiBold"/>
+                      <TextBlock Text="Port (optional for NAT-PMP)" FontSize="13" FontWeight="SemiBold"/>
                       <TextBox Name="FixedInput" MaxLength="5" Style="{StaticResource SettingInput}" AutomationProperties.Name="Fixed forwarded port"/>
                     </StackPanel>
                     <StackPanel Name="FilePanel">
                       <TextBlock Text="Local port file" FontSize="13" FontWeight="SemiBold"/>
-                      <TextBox Name="FileInput" MaxLength="480" Style="{StaticResource SettingInput}" AutomationProperties.Name="Full local path to the provider port file"/>
+                      <TextBox Name="FileInput" MaxLength="248" Style="{StaticResource SettingInput}" AutomationProperties.Name="Full local path to the provider port file"/>
                       <DockPanel>
                         <TextBox DockPanel.Dock="Right" Name="AgeInput" MaxLength="4" Width="82" Style="{StaticResource SettingInput}" AutomationProperties.Name="Port file expiry in seconds"/>
                         <TextBlock Text="Expire after 15 to 3600 seconds" VerticalAlignment="Center" FontSize="13"/>
@@ -912,7 +986,18 @@
                   </StackPanel>
                 </StackPanel>
               </Border>
-              <CheckBox Name="PauseSync" Style="{StaticResource Option}" Content="Pause port sync and keep backup scheduling active" Margin="7,14,0,0"/>
+<Border Background="#1D1932" CornerRadius="12" Padding="17,15" Margin="0,12,0,0">
+              <StackPanel>
+                <DockPanel>
+                  <Path Style="{StaticResource Line}" Data="M3,12 A9,9 0 1 1 6,19 M3,5 V12 H10" Width="17" Height="17" Stretch="Uniform" Stroke="#79ECCD" Margin="0,0,10,0"/>
+                  <TextBlock FontSize="15" FontWeight="SemiBold" Text="Connection recovery"/>
+                </DockPanel>
+                <CheckBox Name="Rebind" Style="{StaticResource Option}" Margin="0,9,0,3" Content="Repair a stale VPN address on the same adapter"/>
+                <CheckBox Name="Restart" Style="{StaticResource Option}" Content="Restart a disconnected standard client once"/>
+                <TextBlock FontSize="12.5" Foreground="#C3BADA" LineHeight="18" TextWrapping="Wrap" Margin="0,6,0,5" Text="After 3 minutes disconnected, request a clean exit. Never force quit or restart on a firewall warning."/>
+              </StackPanel>
+            </Border>
+                          <CheckBox Name="PauseSync" Style="{StaticResource Option}" Content="Pause port sync and keep backup scheduling active" Margin="7,14,0,0"/>
             </StackPanel>
             <StackPanel Name="SafetyPage" Visibility="Collapsed">
               <DockPanel Margin="1,0,1,8">

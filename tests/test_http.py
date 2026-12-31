@@ -13,6 +13,9 @@ SHELL = os.getenv("PWSH") or shutil.which("pwsh") or shutil.which("powershell")
 assert SHELL, "Install PowerShell or set PWSH to its executable path."
 CREDENTIAL = {"username": ["test+user"], "password": ["test &+=!%"]}
 SUITE = {
+    "repair": (1, True), "repair_ignored": (1, False), "repair_disabled": (0, False),
+    "shutdown": (0, True), "shutdown204": (0, True), "shutdown_disabled": (0, False),
+    "shutdown_custom": (0, False), "shutdown_lost": (0, False), "shutdown_denied": (0, False),
     "auto_grant_subnet": (0, False), "auto_grant_local": (0, False),
     "auto_grant_host": (0, False), "auto_grant_both": (0, False), "auto_grant_unknown": (0, False),
     "auto_grant_malformed": (0, False), "auto_permit_subnet": (1, True), "auto_edit_list": (1, False),
@@ -47,7 +50,7 @@ function Read-Host {
     return 'test+user'
 }
 function Get-VerifiedMapping {
-    if ($env:SCENARIO -eq 'lost_tunnel') { return }
+    if ($env:SCENARIO -in 'lost_tunnel','shutdown_lost') { return }
     if ($env:SCENARIO -eq 'last_moment_loss' -and $script:queries -eq 1) { return }
     if ($env:SCENARIO -eq 'after_loss' -and $script:queries -eq 2) { return }
     $script:queries++
@@ -128,7 +131,14 @@ try {
     if ($env:SCENARIO -eq 'shared_scope') { $session.Skip=48 }
     if ($env:SCENARIO -like 'local_*') { $session.Skip=256 }
     Connect-LocalApi $session
-    Sync-Mapping $session @{} $script:fixture ($env:SCENARIO -eq 'preview')
+    if ($env:SCENARIO -like 'repair*') {
+        $session.Rebind=$env:SCENARIO -ne 'repair_disabled'
+        $state=@{Options=@{Rebind=$session.Rebind;Source='Fixed'}}
+        Sync-Mapping $session $state $script:fixture $false
+    } elseif ($env:SCENARIO -like 'shutdown*') {
+        $state=@{Options=@{Restart=$env:SCENARIO -ne 'shutdown_disabled';Source='Fixed';ClientPath=$env:SCENARIO -eq 'shutdown_custom'}}
+        Invoke-LocalApi $session 'app/shutdown' '' -State $state -Mapping $script:fixture
+    } else { Sync-Mapping $session @{} $script:fixture ($env:SCENARIO -eq 'preview') }
 } catch {
     if ($_.Exception.Data['PortSync']) { Write-Host $_.Exception.Message }
     $rc = 3
@@ -209,7 +219,7 @@ class SimulatedAPI(BaseHTTPRequestHandler):
                      bypass_local_auth=False, bypass_auth_subnet_whitelist_enabled=False,
                      web_ui_upnp=False, web_ui_reverse_proxy_enabled=False, upnp=False,
                      web_ui_csrf_protection_enabled=True, web_ui_host_header_validation_enabled=True,
-                     web_ui_clickjacking_protection_enabled=True, current_interface_address="",
+                     web_ui_clickjacking_protection_enabled=True, current_interface_address=s.bound,
                      current_network_interface="lan_2" if scenario == "wrong_adapter" else "tunnel_1",
                      current_interface_name="ProtonVPN", listen_port=s.port)
             if scenario in {"auto_changed", "auto_unsafe"} and sum(q[1].endswith("/preferences") for q in s.requests) == 4:
@@ -240,10 +250,14 @@ class SimulatedAPI(BaseHTTPRequestHandler):
                 data = "{"
             if scenario == "oversize":
                 data = " " * 1050000 + data
+        elif route == "app/shutdown":
+            status = {"shutdown204": 204, "shutdown_denied": 403}.get(scenario, 200)
         elif route == "app/setPreferences":
             if scenario.endswith("204"):
                 status = 204
-            if scenario not in {"ignored", "ignored204"}:
+            if scenario == "repair":
+                s.bound = "10.2.0.2"
+            elif scenario not in {"ignored", "ignored204", "repair_ignored"}:
                 s.port = 63368
         else:
             status = 404
@@ -263,7 +277,8 @@ class SimulatedAPI(BaseHTTPRequestHandler):
 
 def run(server, case, expected, ok):
     server.scenario = case
-    server.port = 63368 if case == "matching" else 50100
+    server.port = 63368 if case == "matching" or case.startswith("repair") else 50100
+    server.bound = "10.2.0.9" if case.startswith("repair") else ""
     server.requests = []
     env = dict(os.environ, SCENARIO=case, LOCAL_TEST_PORT=str(server.server_port))
     r = subprocess.run([SHELL, "-NoProfile", "-NonInteractive", "-Command", RUN],
@@ -280,10 +295,11 @@ def run(server, case, expected, ok):
         if case == name:
             assert route in r.stdout and f"HTTP {status}" in r.stdout, (case, r.stdout)
     # A last-moment disconnect cancels the POST after checking its listener.
-    checks = len(server.requests) + int(case == "last_moment_loss")
+    checks = len(server.requests) + int(case in {"last_moment_loss", "shutdown_disabled", "shutdown_custom", "shutdown_lost"})
     assert f"Checks={checks}" in r.stdout, (case, r.stdout)
     assert server.requests[0][:2] == ("GET", "/api/v2/app/preferences")
     routes = [q[1] for q in server.requests]
+    assert routes.count("/api/v2/app/shutdown") == int(case in {"shutdown", "shutdown204", "shutdown_denied"}), case
     assert routes.count("/api/v2/app/setPreferences") == expected, case
     assert routes.count("/api/v2/transfer/info") == int(case.startswith("auto_peer")), case
     logins = 2 if case in {"auto_restart", "auto_expired", "auto_403", "auto_429"} else int(case not in {"bypass", "shared_anon", "cookie_before_login"})
@@ -304,13 +320,16 @@ def run(server, case, expected, ok):
         assert headers["Referer"] == f"http://127.0.0.1:{server.server_port}/"
         assert not headers.get("Authorization")
         assert path in {"/api/v2/" + route for route in ("auth/login", "auth/logout",
-                        "app/preferences", "app/networkInterfaceList", "app/setPreferences", "transfer/info")}
+                        "app/preferences", "app/networkInterfaceList", "app/setPreferences", "app/shutdown", "transfer/info")}
         if path.endswith("/transfer/info"):
             assert method == "GET" and headers["Cookie"] == "SID=local-test"
         if path.endswith("/login"):
             assert method == "POST" and parse_qs(body) == CREDENTIAL
+        elif path.endswith("/shutdown"):
+            assert method == "POST" and not body and headers["Cookie"] == "SID=local-test"
         elif path.endswith("/setPreferences"):
-            assert method == "POST" and parse_qs(body) == {"json": ['{"listen_port":63368}']}
+            value = '{"current_interface_address":"10.2.0.2"}' if case.startswith("repair") else '{"listen_port":63368}'
+            assert method == "POST" and parse_qs(body) == {"json": [value]}
             assert headers["Cookie"] == ("CustomName=local-test" if case == "custom_cookie" else "SID=local-test")
         else:
             assert not body

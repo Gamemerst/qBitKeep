@@ -108,6 +108,12 @@ foreach ($path in '\\server\share\picture.png','\\?\C:\temp\abc.jpg','https://ex
 Reject { [PortSyncDesktop.Pictures]::Bounds([byte[]]::new(256)) } 'nonimage data'
 $header=[byte[]](137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82,0,0,16,0,0,0,8,0,8,2,0,0,0,0,0,0)
 Check (([PortSyncDesktop.Pictures]::Bounds($header) -join 'x') -eq '4096x2048') 'PNG dimensions'
+$deep=$header.Clone()
+$deep[24]=16
+$deep[25]=6
+Check (([PortSyncDesktop.Pictures]::Bounds($deep) -join 'x') -eq '4096x2048') '16-bit RGBA PNG'
+$deep[25]=3
+Reject { [PortSyncDesktop.Pictures]::Bounds($deep) } 'invalid 16-bit palette'
 $header[22]=20
 Reject { [PortSyncDesktop.Pictures]::Bounds($header) } 'oversized image'
 $header[16]=1

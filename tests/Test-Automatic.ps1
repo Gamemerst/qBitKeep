@@ -523,6 +523,17 @@ $script:answers=[Collections.Queue]::new()
 $script:answers.Enqueue('1')
 $script:answers.Enqueue('invalid')
 Reject {Start-SetupMenu 'sample.ps1'} '*Web UI port*'
+foreach ($case in @(@('6','Example','18181'),@('7','Example','10.2.0.1','','18181'),@('7','Example','10.2.0.1','45001','18181'))) {
+    $script:answers=[Collections.Queue]::new()
+    foreach ($answer in $case) { $script:answers.Enqueue($answer) }
+    Start-SetupMenu 'test.ps1'
+    Check (!$script:answers.Count -and $script:installOptions.Adapter -ceq 'Example') 'native menu consumes the right prompts'
+    if ($case[0] -eq '6') { Check ($script:action -ceq '18181/False/PIA') 'PIA menu' }
+    else {
+        Check ($script:action -ceq '18181/False/PMP' -and $script:installOptions.Gateway -ceq $case[2] -and
+            $script:installOptions.FixedPort -ceq $case[3]) 'NAT-PMP fixed or dynamic menu'
+    }
+}
 foreach ($choice in '4','5') {
     $path=Join-Path ([IO.Path]::GetTempPath()) 'assigned port.txt'
     $script:answers=[Collections.Queue]::new()

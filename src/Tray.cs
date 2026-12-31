@@ -1,9 +1,11 @@
-using System;
-using System.IO;
-using System.Runtime.InteropServices;
-using System.Collections.Generic;
-using System.Text.RegularExpressions;
 namespace PortSyncDesktop {
+    using System;
+    using System.IO;
+    using System.Xml;
+    using System.Runtime.InteropServices;
+    using System.Collections.Generic;
+    using System.Text.RegularExpressions;
+
     // Only the app's constant XAML is tokenized. All choices are assigned as
     // typed brushes or colors afterwards, never parsed as markup or URIs.
     public sealed class Palette {
@@ -82,25 +84,39 @@ namespace PortSyncDesktop {
             int n=raw.Length-6;
             return "#"+raw.Substring(0,n)+Tint(Number(raw.Substring(n)),emblem).ToString("X6");
         }
-        static readonly Regex paints = new Regex(@"\b(Background|Foreground|CaretBrush|BorderBrush|Stroke|Fill|Color|Value)=""#([a-fA-F0-9]{6}|[a-fA-F0-9]{8})""");
+        static XmlDocument Template(string markup) {
+            var document=new XmlDocument { PreserveWhitespace=true, XmlResolver=null };
+            var settings=new XmlReaderSettings { DtdProcessing=DtdProcessing.Prohibit, XmlResolver=null };
+            using(var input=new StringReader(markup))
+            using(var reader=XmlReader.Create(input,settings)) document.Load(reader);
+            return document;
+        }
+        static readonly HashSet<string> PaintAttributes=new HashSet<string> {
+            "Background","Foreground","CaretBrush","BorderBrush","Stroke","Fill","Color","Value"
+        };
         public static string Bind(string markup) {
-            // The shared gradient brushes and the window icon are cloned
-            // separately. WPF cannot share a dynamic gradient across owners.
-            int start=markup.IndexOf("<Style ",StringComparison.Ordinal);
-            int a=markup.IndexOf("<Window.Icon>",StringComparison.Ordinal);
-            int b=markup.IndexOf("</Window.Icon>",StringComparison.Ordinal);
-            string text=paints.Replace(markup,delegate(Match m){
-                if (m.Index<start && m.Groups[1].Value=="Color" || a>=0 && m.Index>a && m.Index<b) return m.Value;
-                string prop=m.Groups[1].Value;
-                return prop+"=\"{DynamicResource "+(prop=="Color"?"Tone":"Ink")+m.Groups[2].Value+"}\"";
-            });
-            foreach(string id in new string[]{"Primary","Surface","Rim","Lilac"})
-                text=text.Replace("{StaticResource "+id+"}","{DynamicResource Live"+id+"}");
-            return text;
+            var document=Template(markup);
+            bool styles=false;
+            foreach(XmlElement element in document.SelectNodes("//*")) {
+                if(element.LocalName=="Style") styles=true;
+                if(element.SelectSingleNode("ancestor-or-self::*[local-name()='Window.Icon']")!=null) continue;
+                foreach(XmlAttribute attr in element.Attributes) {
+                    string value=attr.Value;
+                    foreach(string id in new string[]{"Primary","Surface","Rim","Lilac"})
+                        if(value=="{StaticResource "+id+"}") attr.Value="{DynamicResource Live"+id+"}";
+                    if(!PaintAttributes.Contains(attr.Name) || (attr.Name=="Color" && !styles)) continue;
+                    if(!Regex.IsMatch(value,@"\A#(?:[A-Fa-f0-9]{6}|[A-Fa-f0-9]{8})\z")) continue;
+                    string prefix=attr.Name=="Color"?"Tone":"Ink";
+                    attr.Value="{DynamicResource "+prefix+value.Substring(1)+"}";
+                }
+            }
+            return document.OuterXml;
         }
         public void Define(string boundMarkup) {
-            foreach (Match m in Regex.Matches(boundMarkup,@"\{DynamicResource ((?:Ink|Tone)([0-9A-Fa-f]{6,8}))\}"))
-                Paints[m.Groups[1].Value]=Ink(m.Groups[2].Value,false);
+            foreach(XmlAttribute attr in Template(boundMarkup).SelectNodes("//@*")) {
+                Match m=Regex.Match(attr.Value,@"\A\{DynamicResource ((?:Ink|Tone)([0-9A-Fa-f]{6,8}))\}\z");
+                if(m.Success) Paints[m.Groups[1].Value]=Ink(m.Groups[2].Value,false);
+            }
         }
         // Return the physical work area in DIPs. Adapt to very narrow and
         // short desktops only after ordinary vertical scrolling is exhausted.

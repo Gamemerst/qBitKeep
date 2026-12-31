@@ -43,7 +43,7 @@ foreach ($replacement in '','45454') {
     Check (!$script:copied) 'expiry or reassignment between display and click'
 }
 
-$shared=@{Backup=@{Differences=@{Id='sample';Files=@('Conflict   example.ini')};Snapshot=@{Plan=@{Enabled=$true;Folder='sample'};Code='Conflict'}}}
+$shared=@{Backup=@{Snapshot=@{Differences=@{Id='sample';Files=@('Conflict   example.ini')};Plan=@{Enabled=$true;Folder='sample'};Code='Conflict'}}}
 $details=@{}
 foreach ($name in 'ChangeFiles','ConfirmMessage','ConfirmBar','Tabs','Scroll','Actions','BackupActions','PlanActions','SettingsActions') {
     $details[$name]=@{}
@@ -76,6 +76,10 @@ Close-Confirm
 Check ($requests.Action -eq 'Repair' -and [object]::ReferenceEquals($requests.Review,$shared.Backup.Snapshot)) 'approval belongs to the reviewed snapshot'
 
 Initialize-BackupEngine
+foreach ($n in 1..40) { [PortSyncLocal.Diagnostics]::Record('Poll',[IO.IOException]::new('private sample 127.0.0.1')) }
+$log=[PortSyncLocal.Diagnostics]::Snapshot()
+Check ($log.Length -eq 32 -and !($log -match 'private|127\.0') -and $log[0] -match 'Poll  IOException  0x') 'bounded redaction'
+[PortSyncLocal.Diagnostics]::Clear()
 $folder=Join-Path ([IO.Path]::GetTempPath()) ('PortSync-'+[guid]::NewGuid().ToString('N'))
 $null=[IO.Directory]::CreateDirectory($folder)
 $service=$null
@@ -86,13 +90,15 @@ try {
     Check (![PortSyncBackup.CopyJob]::PickerStart('relative',$false)) 'relative path ignored'
     Check (![PortSyncBackup.CopyJob]::PickerStart((Join-Path $folder 'missing'),$true)) 'missing path ignored'
     $service=Start-BackupService $bus $stop $folder
-    foreach ($action in 'Run','Repair') {
-        $bus.Request=@{Action=$action}
-        $null=$bus.Wake.Set()
+    foreach ($action in 'Run','Discard','Repair','Run') {
+        $bus.Commands.Enqueue(@{Action=$action})
+    }
+    $null=$bus.Wake.Set()
+    foreach ($action in 'Run','Repair','Run') {
         $timer=[Diagnostics.Stopwatch]::StartNew()
-        while (!$bus.Reply -and !$bus.Failed -and $timer.Elapsed.TotalSeconds -lt 8) { Start-Sleep -Milliseconds 25 }
-        Check ($bus.Reply -and $bus.Reply.Code -eq 'Off') "disabled worker acknowledges $action"
-        $bus.Reply=$null
+        while ($bus.Responses.IsEmpty -and !$bus.Failed -and $timer.Elapsed.TotalSeconds -lt 8) { Start-Sleep -Milliseconds 25 }
+        $reply=$null
+        Check ($bus.Responses.TryDequeue([ref]$reply) -and $reply.Code -eq 'Off') "disabled worker acknowledges $action"
     }
     Check ([IO.Directory]::GetFileSystemEntries($folder).Length -eq 0) 'no profile or backup created while off'
 } finally {

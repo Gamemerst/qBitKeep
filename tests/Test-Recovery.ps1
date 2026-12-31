@@ -131,7 +131,9 @@ try {
     $type=(Get-Command Initialize-BackupEngine).ScriptBlock.Ast.Find({
         param($n) $n -is [Management.Automation.Language.StringConstantExpressionAst] -and $n.Value.Contains('namespace PortSyncBackup')
     },$true).Value
-    Add-Type -TypeDefinition ($type.Replace('namespace PortSyncLocal','namespace LocalFault').Replace('PortSyncBackup','RecoveryFault').Replace('namespace PortSyncDesktop','namespace PicturesFault').Replace('if (!undo) applied.Add(f);',
+    $compilerOptions=@{}
+    if ($PSVersionTable.PSEdition -eq 'Desktop') { $compilerOptions.ReferencedAssemblies=@('System.dll','System.Core.dll','System.Xml.dll','System.Runtime.Serialization.dll') }
+    Add-Type @compilerOptions -TypeDefinition ($type.Replace('PortSyncLocal','LocalFault').Replace('PortSyncBackup','RecoveryFault').Replace('namespace PortSyncDesktop','namespace PicturesFault').Replace('if (!undo) applied.Add(f);',
         'if (!undo) { applied.Add(f); if(applied.Count==2) { if (bus.ContainsKey("SimulateEdit")) File.WriteAllText(f.Dest,"external"); throw new IOException(); } }'))
     foreach ($external in $false,$true) {
         Put $ini 'before'

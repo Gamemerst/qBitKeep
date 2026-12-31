@@ -13,7 +13,7 @@ Include the qBitKeep, qBittorrent, Windows and PowerShell versions, the selected
 ## Make a change
 
 1. Start a branch from `main` and keep unrelated work separate. Use a disposable Windows profile for installation and recovery experiments.
-2. Edit the PowerShell logic in `qBitKeep.ps1`. For bundled C# helpers or XAML layouts, edit `src/` and run `python tools/package.py --sync`. Review the resulting script.
+2. Edit PowerShell in `src/powershell/` and the bundled C# and XAML in `src/`. The root script is generated. Run `python tools/package.py --sync`. Review the resulting script.
 3. If the script or desktop host changed, follow the [checksum instructions](AUDIT.md#rebuild-the-release). Keep the launcher, documentation and script in agreement. Git checks out PowerShell and batch files with Windows line endings.
 4. Run `python tools/package.py --check` and the [relevant tests](AUDIT.md#reproduce-the-tests). Include a regression test for a behavior change. The [Windows checklist](AUDIT.md#windows-acceptance-checklist) covers the tray and live interactions.
 5. Review `git diff --check`, the staged file list and the changes themselves. In the pull request, note what you tested, any limits, and any changes to network access, credentials or file writes.

@@ -8,11 +8,11 @@ Please report suspected vulnerabilities privately. This includes unexpected netw
 2. Give the version, Windows and PowerShell versions, a short description of what happened and the possible impact. Include steps using an empty test profile and invented values when possible.
 3. If that button is missing, use an ordinary issue only to request a private contact method. A title such as “Please enable private security reporting” is enough. If issues are disabled, wait for a private channel. Never post a proof of concept or personal data in public to request help. Keep technical details out of public issues, discussions and pull requests.
 
-Remove usernames, full paths, IP addresses, ports, torrent names and tracker URLs. Never attach real settings, backups, logs, cookies, passwords, `.dpapi` files, `.torrent` files or resume data. A screenshot can reveal these details too.
+Remove usernames, full paths, IP addresses, ports, torrent names and tracker URLs. Never attach real settings, backups, logs, cookies, passwords, recovery passphrases, `.qbk` files, `.dpapi` files, `.torrent` files or resume data. A screenshot can reveal these details too.
 
 ## Versions and updates
 
-The current 1.3 line is the focus for fixes. Older builds have no scheduled backports. Check **Releases** manually and [verify the download](docs/guide.md#verify-the-download) before upgrading. qBitKeep has no automatic update service.
+Version 1.4.3 is the current public release. Older builds have no scheduled backports. Check **Releases** manually and [verify the download](docs/guide.md#verify-the-download) before upgrading. qBitKeep has no automatic update service.
 
 ## If you suspect exposure
 

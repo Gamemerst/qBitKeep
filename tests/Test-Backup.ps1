@@ -67,15 +67,40 @@ try {
         $badPlan=$p.Clone();$badPlan.Folder=$bad
         Expect Unsafe { Check-Plan $badPlan }
     }
-    $badPlan=$p.Clone();$badPlan.Folder="$drive/qBittorrent"
+    $badPlan=$p.Clone();$badPlan.Folder=Join-Path $drive 'qBittorrent'
     Expect Parent { Check-Plan $badPlan }
     $when=[datetime]::new(2026,3,1,3,0,0)
+    # Exercise a known DST zone even on a machine set to UTC.
+    $zoneName=if ([Environment]::OSVersion.Platform -eq 'Win32NT') { 'Eastern Standard Time' } else { 'America/New_York' }
+    $zone=[TimeZoneInfo]::FindSystemTimeZoneById($zoneName)
+    $early=[datetimeoffset]::Parse('2026-11-01T05:30Z')
+    $late=$early.AddHours(1)
+    foreach ($hours in 1,24,168) {
+        $one=[PortSyncLocal.BackupSchedule]::Slot($early,$zone,'01:00',$hours)
+        $two=[PortSyncLocal.BackupSchedule]::Slot($late,$zone,'01:00',$hours)
+        Check (($one -ne $two) -eq ($hours -eq 1)) "fall repeat $hours"
+    }
+    $gap=[datetimeoffset]::Parse('2026-03-08T07:00Z')
+    Check ([PortSyncLocal.BackupSchedule]::Slot($gap,$zone,'02:30',24) -eq '20260308') 'missed spring slot'
     $clock=@{After=$when;Sleep=0L;Trigger='Sign-in'}
     Check ((Get-Schedule $p $h $clock $when.AddSeconds(-1) 0) -eq '') 'login grace'
     Check ((Get-Schedule $p $h $clock $when 0) -eq 'Sign-in') 'sign in'
     $clock.Trigger=''
     Check ((Get-DailyKey $p $when.AddSeconds(-1)) -ceq '20260228') 'late missed day rollover'
     Check ((Get-Schedule $p $h $clock $when 0) -eq 'Daily') 'daily due'
+    & {
+        $due=Get-DailyKey $p $when
+        $pending=$h.Clone()
+        $pending.Day='20260228'
+        function Invoke-CopyPlan { throw 'Budget' }
+        Expect Budget { Invoke-ScheduledCopy $p $pending $clock $due $false $null }
+        Save-Plan $p $pending
+        $next=(Read-Plan).History
+        Check ($next.Day -eq '20260228' -and (Get-Schedule $p $next $clock $when 0) -eq 'Daily') 'failed slot survives reload'
+        function Invoke-CopyPlan { return $pending.Clone() }
+        $done=Invoke-ScheduledCopy $p $next $clock $due $false $null
+        Check ($done.Day -eq $due -and !(Get-Schedule $p $done $clock $when 0)) 'success completes due slot'
+    }
     $h.Day=Get-DailyKey $p $when
     Check (!(Get-Schedule $p $h $clock $when.AddHours(2) 0)) 'daily once'
     Check (!(Get-Schedule $p $h $clock $when 20000)) 'wake delay'
