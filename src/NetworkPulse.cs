@@ -1,7 +1,8 @@
-using System;
-using System.Threading;
-using System.Net.NetworkInformation;
 namespace PortSyncDesktop {
+    using System;
+    using System.Threading;
+    using System.Net.NetworkInformation;
+
     public sealed class NetworkPulse : IDisposable {
         public readonly AutoResetEvent Signal = new AutoResetEvent(false);
         readonly object gate = new object();

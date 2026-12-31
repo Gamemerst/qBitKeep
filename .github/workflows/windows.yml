@@ -35,6 +35,8 @@ jobs:
           if ($LASTEXITCODE) { throw 'Checkout failed' }
       - name: Check embedded C# and XAML against source
         run: python tools/package.py --check
+      - name: Run C# contracts independently of the watcher
+        run: dotnet run --project tests/core/QBitKeep.Core.Tests.csproj -c Release
       - name: Render examples from an isolated test profile
         if: github.event_name == 'workflow_dispatch' && inputs.examples
         shell: pwsh
@@ -69,8 +71,16 @@ jobs:
         shell: pwsh
         run: |
           $env:TMP = $env:TEMP = $env:RUNNER_TEMP
+          foreach ($writer in 'powershell.exe','pwsh.exe') {
+            $reader=if ($writer -eq 'powershell.exe') { 'pwsh.exe' } else { 'powershell.exe' }
+            $id=[guid]::NewGuid().ToString('D')
+            & $writer -NoProfile -NonInteractive -File ./tests/Test-ProfileBridge.ps1 Write $id
+            if ($LASTEXITCODE) { throw "Profile write failed on $writer" }
+            & $reader -NoProfile -NonInteractive -File ./tests/Test-ProfileBridge.ps1 Read $id
+            if ($LASTEXITCODE) { throw "Profile import failed on $reader" }
+          }
           foreach ($hostPath in 'powershell.exe','pwsh.exe') {
-            foreach ($suite in 'Appearance','Providers','Health','TrayActions','Interrupted','Recovery','Windows','WindowsFlow') {
+            foreach ($suite in 'Safety','Automatic','Settings','Backup','Transport','Appearance','Providers','Health','TrayActions','Interrupted','Recovery','Native','Versions','ArchiveInterrupt','Online','Windows','WindowsFlow') {
               Write-Host "Running $suite on $hostPath"
               & $hostPath -NoLogo -NoProfile -STA -NonInteractive -File "./tests/Test-$suite.ps1"
               if ($LASTEXITCODE -ne 0) { throw "$suite failed on $hostPath" }

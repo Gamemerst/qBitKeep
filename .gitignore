@@ -30,3 +30,9 @@ __pycache__/
 *.key
 *.p12
 *.token
+*.qbk
+*.qbk.part
+/src/bin/
+/src/obj/
+/tests/core/bin/
+/tests/core/obj/

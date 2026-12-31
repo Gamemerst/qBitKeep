@@ -33,7 +33,10 @@ try {
         $plan.Roaming=Join-Path $base 'cfg'
         $plan.Local=Join-Path $base 'data'
         $plan.Folder=Join-Path $base 'drive'
-        Save-Plan $plan (New-History)
+        $h=New-History
+        # No destination file. Exercise only the bookkeeping action.
+        $h.Retire=@(@{Id='20260101-010000-00000000000000000000000000000001.qbk';Hash=('A'*64);Deferred=$true})
+        Save-Plan $plan $h
     } $profile $root
     # Add a driver to the test copy of the UI loop. Control events execute on
     # the same STA as the application, without sending desktop mouse input.
@@ -139,7 +142,7 @@ try {
                         Press-Control $details.SetColor
                         Press-Control $details.Apply
                         if ($view.Page -ne 'Sync' -or (Read-Appearance).Colors[5] -cne '78F012') { throw ('Color profile failed '+$details.Feedback.Text) }
-                        if ([object]::ReferenceEquals($savedIcon,$view.Art) -or $Shared.Request) { throw 'Wrong save scope' }
+                        if ([object]::ReferenceEquals($savedIcon,$view.Art) -or !$Shared.Commands.IsEmpty) { throw 'Wrong save scope' }
                         $view.SavedUntil=[datetimeoffset]::MinValue
                         Refresh-Display -Force
                         Save-Example 'mullvad'
@@ -222,6 +225,19 @@ try {
                         $Shared.Checking=$false
                         if ((Get-SupportSummary) -match '52104|8080|127\.0\.0\.1') { throw 'Private value in summary' }
                         Press-Control $details.BackupTab
+                        Refresh-Backup
+                        if ($details.CleanupPanel.Visibility -ne 'Visible') { throw 'Missing cleanup note' }
+                        Press-Control $details.KeepOffline
+                        Press-Control $details.ConfirmCancel
+                        if ($view.Pending) { throw 'Cleanup cancel changed state' }
+                        Press-Control $details.KeepOffline
+                        Press-Control $details.ConfirmAccept
+                        if ($view.Pending -ne 'KeepOffline') { throw 'No cleanup request' }
+                        $Shared.Stage=21
+                    }
+                    21 {
+                        if ($view.Pending) { break }
+                        if ($details.CleanupPanel.Visibility -ne 'Collapsed' -or $Shared.Backup.Snapshot.Summary.Deferred) { throw 'Cleanup dismissal failed' }
                         Press-Control $details.Manage
                         Press-Control $details.DetectFolders
                         $Shared.Stage=10
@@ -265,13 +281,17 @@ try {
                         Press-Control $details.Privacy
                         Press-Control $details.Settings
                         Press-Control $details.ProviderTab
+                        Press-Control $details.UsePIA
+                        if ($details.CustomProvider.Visibility -ne 'Visible' -or $details.FixedPanel.Visibility -eq 'Visible') { throw 'PIA editor' }
+                        Press-Control $details.UsePMP
+                        if ($details.GatewayPanel.Visibility -ne 'Visible' -or $details.FixedPanel.Visibility -ne 'Visible') { throw 'PMP editor' }
                         Press-Control $details.UseFixed
                         Show-AdapterChoices @()
                         if ($details.AdapterList.Visibility -ne 'Visible') { throw 'Missing empty list feedback' }
                         Show-AdapterChoices @('AirVPN','PIA WireGuard','Home tunnel')
                         if ($details.AdapterChoices.Children.Count -ne 3) { throw 'Missing adapter choices' }
                         Press-Control $details.AdapterChoices.Children[0]
-                        if ($details.AdapterInput.Text -cne 'AirVPN' -or $details.AdapterChoices.Children.Count -or $Shared.Request) { throw 'Selection should only fill the draft' }
+                        if ($details.AdapterInput.Text -cne 'AirVPN' -or $details.AdapterChoices.Children.Count -or !$Shared.Commands.IsEmpty) { throw 'Selection should only fill the draft' }
                         if ($details.PreviewMark.Tag -ne 'Air') { throw 'Preview did not follow adapter' }
                         if ($Shared.Examples) {
                             $details.FixedInput.Text='52104'
@@ -345,6 +365,28 @@ try {
                         Open-Popup
                         Open-Popup
                         if ($popup.Window.IsVisible) { throw 'Popup did not toggle closed' }
+                        Open-Details 'Vault'
+                        Press-Control $details.Manage
+                        $details.EnableCopy.IsChecked=$true
+                        $details.Keep.Text='3'
+                        $details.CreateKey.Password='example phrase in a test'
+                        $details.RepeatKey.Password='example phrase in a test'
+                        Press-Control $details.SavePlan
+                        Press-Control $details.ConfirmAccept
+                        $Shared.Stage=11
+                    }
+                    11 {
+                        if ($view.Pending -or $Shared.Backup.Snapshot.Code -in @('New','Running')) { break }
+                        if ($Shared.Backup.Snapshot.Code -ne 'Healthy') { throw ('History save failed '+$details.PlanNote.Text+' '+$details.BackupDetail.Text) }
+                        if ($details.CreateKey.SecurePassword.Length -or $details.RepeatKey.SecurePassword.Length) { throw 'Passphrase retained' }
+                        Press-Control $details.Recover
+                        if ($details.Snapshots.Items.Count -ne 2) { throw 'Missing encrypted snapshot or import option' }
+                        Press-Control $details.ApplyRestore
+                        $Shared.Stage=12
+                    }
+                    12 {
+                        if ($view.Pending) { break }
+                        if ($details.RestoreTotal.Text -ne '3') { throw ('Snapshot preview '+$details.RecoveryNote.Text) }
                         $Shared.Stage=8
                     }
                 }
@@ -394,20 +436,19 @@ try {
         Script=(Join-Path $profile 'dummy.ps1');State=(Join-Path $profile 'state.txt')}
     [IO.File]::WriteAllBytes($paths.Profile,(Protect-Login ([Text.Encoding]::ASCII.GetBytes('username=test&password=sample')) 8080 $worker.Options))
     $timer=[Diagnostics.Stopwatch]::StartNew()
-    while ($tray.UI.Stage -ne 8 -and $timer.Elapsed.TotalSeconds -lt 45) {
+    while ($tray.UI.Stage -ne 8 -and $timer.Elapsed.TotalSeconds -lt 90) {
         if ($tray.UI.TestFailure) { throw $tray.UI.TestFailure }
         if ($tray.Task.IsCompleted -or $bus.Failed) { throw 'Test worker stopped' }
         if ($wake.WaitOne(100)) {
-            if (!$tray.UI.Request) {
+            $req=$null
+            if (!$tray.UI.Commands.TryDequeue([ref]$req)) {
                 $tray.UI.CheckedOnce=$true
                 continue
             }
-            $req=$tray.UI.Request
-            $tray.UI.Request=$null
             $reply=Invoke-SettingsRequest $paths $worker $req
             if ($reply.Kind -eq 'Error') { throw $reply.Note }
             if ($reply.Kind -eq 'Saved') { $tray.UI.Options=(Read-Login $paths -HeaderOnly).Options }
-            $tray.UI.Reply=$reply
+            $tray.UI.Responses.Enqueue($reply)
         }
     }
     if ($tray.UI.Stage -ne 8) { throw "Timed out in phase $($tray.UI.Stage)" }

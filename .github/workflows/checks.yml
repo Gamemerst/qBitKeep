@@ -21,6 +21,24 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Compile the extracted C# core independently
+        run: dotnet build src/QBitKeep.Core.csproj -c Release
+      - name: Test the C# core without a PowerShell host
+        run: dotnet run --project tests/core/QBitKeep.Core.Tests.csproj -c Release
+      - name: Analyze assembled PowerShell with pinned PSScriptAnalyzer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $archive=Join-Path $env:RUNNER_TEMP analyzer.zip
+          Invoke-WebRequest https://www.powershellgallery.com/api/v2/package/PSScriptAnalyzer/1.24.0 -OutFile $archive -MaximumRetryCount 3
+          if ((Get-FileHash $archive).Hash -ne 'e86c97d44bb1bc8a1de35e753b85ea1d938f6f9f881639a181507e079bca4556') { throw 'Analyzer digest mismatch' }
+          $folder=Join-Path $env:RUNNER_TEMP analyzer
+          Expand-Archive $archive $folder
+          Import-Module (Join-Path $folder PSScriptAnalyzer.psd1)
+          $rules='PSAvoidUsingInvokeExpression','PSAvoidUsingPlainTextForPassword','PSAvoidUsingComputerNameHardcoded','PSAvoidUsingConvertToSecureStringWithPlainText','PSAvoidUsingUsernameAndPasswordParams','PSUsePSCredentialType','PSAvoidUsingWMICmdlet','PSAvoidUsingBrokenHashAlgorithms','PSAvoidUsingAllowUnencryptedAuthentication'
+          $errors=@(Invoke-ScriptAnalyzer ./qBitKeep.ps1 -Severity Error)
+          $errors+=@(Invoke-ScriptAnalyzer ./qBitKeep.ps1 -IncludeRule $rules)
+          if ($errors.Count) { $errors | Format-List; throw 'PowerShell analysis failed' }
       - name: Build and check both archives
         run: |
           set -euo pipefail
@@ -34,7 +52,7 @@ jobs:
         run: |
           set -euo pipefail
           cd dist/qBitKeep-*[0-9]
-          for suite in Safety Automatic Settings Backup Interrupted TrayActions Recovery Health Providers Appearance; do
+          for suite in Safety Automatic Settings Backup Interrupted TrayActions Recovery Health Providers Appearance Versions ArchiveInterrupt Native Transport; do
             pwsh -NoLogo -NoProfile -NonInteractive -File "tests/Test-$suite.ps1"
           done
           python3 tests/test_http.py

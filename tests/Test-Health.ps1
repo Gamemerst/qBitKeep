@@ -197,8 +197,13 @@ function New-NetworkPulse {
     return $script:network
 }
 function Start-Tray($stop,$options,$wake) {
-    $script:ui=@{Checking=$false;Request=$null;Wake=$wake}
+    $script:ui=@{Checking=$false;Wake=$wake;Commands=[Collections.Concurrent.ConcurrentQueue[object]]::new()
+        Responses=[Collections.Concurrent.ConcurrentQueue[object]]::new()}
     return @{UI=$script:ui;Task=@{IsCompleted=$false}}
+}
+function Invoke-SettingsRequest($paths,$worker,$request) {
+    if ($request.Action -ne 'Detect') { throw 'Unexpected queued action' }
+    return @{Kind='Detected'}
 }
 function Set-WatchState {}
 function Close-Tray {}
@@ -212,7 +217,7 @@ function Invoke-WatchCycle($w) {
     $w.Expires=$w.VerifiedAt.AddMinutes(1)
     switch ($script:cycle) {
         1 { $null=$script:network.Signal.Set() }
-        2 { $script:ui.Checking=$true; $null=$script:ui.Wake.Set() }
+        2 { $script:ui.Commands.Enqueue(@{Action='Detect'}); $script:ui.Checking=$true; $null=$script:ui.Wake.Set() }
         3 { $null=$script:fakeStop.Set() }
         default { throw 'Unexpected wake' }
     }
@@ -221,6 +226,8 @@ function Invoke-WatchCycle($w) {
 $script:response=[pscustomobject]@{connection_status='connected'}
 try {
     Invoke-TrayWatcher @{Root='dummy'} (New-WatchState) $script:fakeStop 8080
+    $answer=$null
+    Check ($script:ui.Commands.IsEmpty -and $script:ui.Responses.TryDequeue([ref]$answer) -and $answer.Kind -eq 'Detected') 'settings and manual check share a wake'
     Check ($script:cycle -eq 3 -and ($script:observed -join '') -eq '') 'manual and network wake both invalidate match cache'
     Check (!$script:ui.Checking -and $script:ui.Snapshot.Peer.Label -eq 'Connected') 'manual check posts a result'
 } finally { $script:fakeStop.Dispose() }

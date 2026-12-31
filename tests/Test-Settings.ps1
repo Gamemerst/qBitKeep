@@ -45,6 +45,7 @@ foreach ($header in @('v1|8080|*|5|0|1','v2|8080|*|5|2|1','v2|8080|*|5|1|0|extra
     Reject { Read-LoginBytes ([Text.Encoding]::ASCII.GetBytes($header+"`nusername=x&password=y")) } 'invalid profile'
 }
 function Listener($IP,$Owner=42) { [pscustomobject]@{LocalAddress=$IP;OwningProcess=$Owner} }
+function Get-NativeListeners { return $null }
 function Get-NetTCPConnection { $script:listeners }
 function Get-Process {
     [pscustomobject]@{Path=$script:pathToApp; SessionId=$script:sessionID; Id=42; StartTime=$script:stamp}
@@ -171,7 +172,8 @@ try {
     $worker.Blocked=$false
     # Simulate a pending settings save while the worker is in backoff.
     function Start-Tray($stop,$options,$wake) {
-        $script:ui=@{ Request=@{Action='Save';Address='127.0.0.1';Port='19090';Interval='3';Hide=$false;Motion=$true} }
+        $script:ui=@{Commands=[Collections.Concurrent.ConcurrentQueue[object]]::new(); Responses=[Collections.Concurrent.ConcurrentQueue[object]]::new()}
+        $script:ui.Commands.Enqueue(@{Action='Save';Address='127.0.0.1';Port='19090';Interval='3';Hide=$false;Motion=$true})
         $null=$wake.Set()
         return @{UI=$script:ui;Task=@{IsCompleted=$false}}
     }
@@ -186,7 +188,7 @@ try {
     $script:stop=[Threading.ManualResetEvent]::new($false)
     try { Invoke-TrayWatcher $paths $worker $script:stop 18080 }
     finally { $script:stop.Dispose() }
-    Check ($script:cycles -eq 2 -and $script:lastPort -eq 19090 -and $script:ui.Reply.Kind -eq 'Saved') 'worker wakes and retries on new endpoint'
+    Check ($script:cycles -eq 2 -and $script:lastPort -eq 19090 -and $script:ui.Responses.ToArray()[0].Kind -eq 'Saved') 'worker wakes and retries on new endpoint'
     Check ($script:ui.Options.Interval -eq 3 -and !$script:ui.Options.ContainsKey('Form')) 'editor receives settings only'
     Check ([IO.File]::ReadAllText($paths.State) -notmatch '19090|127\.0|username|password') 'no address, port or credentials in state file'
 } finally {

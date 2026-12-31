@@ -7,10 +7,23 @@ Assert-Platform
 Assert-TrayLayout
 $stage=Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) ('qBitKeep-Test-'+[guid]::NewGuid())
 try {
-    $build=Build-DesktopHost (Join-Path (Split-Path $PSScriptRoot) 'qBitKeep.ps1') $stage
+    $elevated=[Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+        [Security.Principal.WindowsBuiltInRole]::Administrator)
+    $savedModules=$env:PSModulePath
+    $build=$null
+    try {
+        # The child must rebuild the 5.1 path without relying on an inherited path.
+        $null=Get-Command Get-FileHash,Start-Process -ErrorAction Stop
+        $env:PSModulePath=$stage
+        $build=Build-DesktopHost (Join-Path (Split-Path $PSScriptRoot) 'qBitKeep.ps1') $stage
+        if ($elevated) { throw 'Elevated desktop host accepted a script' }
+    } catch {
+        if (!$elevated -or $_.Exception.Message -notlike '*refused elevated preflight (code 4)*') { throw }
+        'PASS elevated host refused preflight. Non-elevated preflight needs a standard desktop.'
+    } finally { $env:PSModulePath=$savedModules }
     if ([IO.Directory]::GetFileSystemEntries($stage).Length) { throw 'Staged files left after compilation' }
 } finally { if ([IO.Directory]::Exists($stage)) { [IO.Directory]::Delete($stage) } }
-if ($build.Bytes.Length -lt 1024) { throw 'Optional desktop host build failed' }
+if (!$elevated -and $build.Bytes.Length -lt 1024) { throw 'Optional desktop host build failed' }
 $root = Join-Path ([IO.Path]::GetTempPath()) ('PortSync test ' + [guid]::NewGuid())
 $paths = @{
     Root=$root

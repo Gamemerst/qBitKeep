@@ -21,15 +21,19 @@ namespace PortSyncLocal {
         static void Read(int port,int family,List<Listener> found) {
             int size=0;
             const int listeners=3;
-            if (GetExtendedTcpTable(IntPtr.Zero,ref size,false,family,listeners,0)!=122)
-                throw new IOException();
+            const uint insufficientBuffer=122, noData=232, notSupported=50;
+            const int ipv6=23;
+            uint status=GetExtendedTcpTable(IntPtr.Zero,ref size,false,family,listeners,0);
+            if (status==noData || (family==ipv6 && status==notSupported) || (status==0 && size<=4)) return;
+            if (status!=insufficientBuffer && status!=0) throw new IOException();
             for (int attempt=0;attempt<3;attempt++) {
                 if (size<4 || size>4194304) throw new IOException();
                 int capacity=size;
                 IntPtr ptr=Marshal.AllocHGlobal(size);
                 try {
                     uint result=GetExtendedTcpTable(ptr,ref size,false,family,listeners,0);
-                    if (result==122) continue;
+                    if (result==insufficientBuffer) continue;
+                    if (result==noData || (family==ipv6 && result==notSupported) || (result==0 && size==0)) return;
                     if (result!=0 || size>capacity || size<4) throw new IOException();
                     // MIB_TCPROW_OWNER_PID and MIB_TCP6ROW_OWNER_PID.
                     int count=Marshal.ReadInt32(ptr), stride=family==2?24:56;
@@ -58,6 +62,9 @@ namespace PortSyncLocal {
 }
 
 namespace PortSyncBackup {
+    [Flags]
+    public enum FileGroup { Settings=1, Progress=2, Feeds=4, Plugins=8, GeoIP=16 }
+
     // Only explicit local reviews display relative names. No file names
     // in persistent history, notifications or error messages.
     public sealed class Problem : Exception {
@@ -65,9 +72,18 @@ namespace PortSyncBackup {
         public Problem(string code) : base(code) { Code = code; }
     }
 
-    public sealed class CopyJob {
+    public sealed partial class CopyJob {
         static readonly bool Windows = Path.DirectorySeparatorChar == '\\';
         static readonly StringComparison Ignore = StringComparison.OrdinalIgnoreCase;
+        const int OpenExisting=3;
+        const uint ReadAttributes=0x80, InspectLink=0x02200000;
+        const uint RecallOrOffline=0x00400000 | 0x00040000 | (uint)FileAttributes.Offline;
+        const uint CloudMask=0xFFFF0FFF, CloudTag=0x9000001A;
+        const uint PictureExcluded=RecallOrOffline | (uint)(FileAttributes.Hidden|FileAttributes.System);
+        public static void Cleanup(string file) {
+            try { File.Delete(file); }
+            catch(Exception error) { PortSyncLocal.Diagnostics.Record(PortSyncLocal.Stage.Cleanup,error); }
+        }
         const long MaxFile = 512L * 1024 * 1024;
         readonly WaitHandle stop;
         readonly Hashtable bus;
@@ -114,7 +130,7 @@ namespace PortSyncBackup {
             if ((info.Attributes & (uint)FileAttributes.ReparsePoint)!=0) {
                 TagInfo tag;
                 if (!cloud || !GetFileInformationByHandleEx(file,9,out tag,8) ||
-                    (tag.Tag & 0xFFFF0FFFu)!=0x9000001Au) throw new Problem("Unsafe");
+                    (tag.Tag & CloudMask)!=CloudTag) throw new Problem("Unsafe");
             }
             var path=new StringBuilder(512);
             uint n=GetFinalPathNameByHandleW(file,path,(uint)path.Capacity,0);
@@ -127,19 +143,20 @@ namespace PortSyncBackup {
         // Refuse junctions, including an unexpected change since the tree walk.
         public static SafeFileHandle PinFolder(string path,bool cloud) {
             if (!Windows) return null;
-            var h=CreateFileW(path,0x80,3,IntPtr.Zero,3,0x02200000,IntPtr.Zero);
+            var h=CreateFileW(path,ReadAttributes,3,IntPtr.Zero,OpenExisting,InspectLink,IntPtr.Zero);
             try { Verify(h,path,true,cloud); return h; }
             catch { h.Dispose(); throw; }
         }
 
         static FileStream OpenChecked(string path,bool create,bool cloud,bool picture) {
+            if (Windows && path!=null && path.Length>248) throw new Problem("LongPath");
             var stream=create
                 ? new FileStream(path,FileMode.CreateNew,FileAccess.ReadWrite,FileShare.None)
                 : new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read,65536,FileOptions.SequentialScan);
             try {
                 if (Windows) {
                     var info=Verify(stream.SafeFileHandle,path,false,cloud);
-                    if (picture && (info.Attributes & 0x441006u)!=0) throw new Problem("Unsafe");
+                    if (picture && (info.Attributes & PictureExcluded)!=0) throw new Problem("Unsafe");
                 }
                 return stream;
             } catch { stream.Dispose(); throw; }
@@ -149,6 +166,40 @@ namespace PortSyncBackup {
             path=Canonical(path);
             CheckPrivateFile(path);
             return OpenChecked(path,create,false,false);
+        }
+
+        public static FileStream OpenShared(string path) {
+            path=Canonical(path);
+            CheckPrivateFile(path);
+            var stream=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete);
+            try {
+                if (Windows) Verify(stream.SafeFileHandle,path,false,false);
+                return stream;
+            } catch { stream.Dispose(); throw; }
+        }
+
+        public static void WritePrivateAtomic(string path,byte[] data) {
+            path=Canonical(path);
+            CheckPrivateFile(path);
+            string parent=Path.GetDirectoryName(path);
+            using(PinFolder(parent,false)) {
+                string temp=Path.Combine(parent,Path.GetRandomFileName());
+                bool mine=false;
+                try {
+                    using(var output=OpenPrivate(temp,true)) {
+                        mine=true;
+                        output.Write(data,0,data.Length);
+                        output.Flush(true);
+                    }
+                    if(File.Exists(path)) {
+                        // A shared read handle cannot pin a name. Close it before
+                        // ReplaceFileW so the old file is not held delete-pending.
+                        using(OpenShared(path)) { }
+                        File.Replace(temp,path,null);
+                    } else File.Move(temp,path);
+                    mine=false;
+                } finally { if(mine) Cleanup(temp); }
+            }
         }
 
         public static byte[] ReadPrivate(string path,int limit) {
@@ -182,13 +233,14 @@ namespace PortSyncBackup {
         // Windows cloud tag family on the explicitly chosen destination.
         static bool Cloud(string path) {
             if (!Windows) return false;
-            using (SafeFileHandle h=CreateFileW(path,0,7,IntPtr.Zero,3,0x02200000,IntPtr.Zero)) {
+            using (SafeFileHandle h=CreateFileW(path,0,7,IntPtr.Zero,OpenExisting,InspectLink,IntPtr.Zero)) {
                 TagInfo t;
                 return !h.IsInvalid && GetFileInformationByHandleEx(h,9,out t,8)
-                    && (t.Tag & 0xFFFF0FFFu)==0x9000001Au;
+                    && (t.Tag & CloudMask)==CloudTag;
             }
         }
         static bool Check(string path, bool cloud, bool directory, bool optional) {
+            if (Windows && path!=null && path.Length>248) throw new Problem("LongPath");
             FileAttributes a;
             try { a=File.GetAttributes(path); }
             catch (FileNotFoundException) { if (optional) return false; throw; }
@@ -198,6 +250,7 @@ namespace PortSyncBackup {
             return true;
         }
         static string Canonical(string path) {
+            if (Windows && path!=null && path.Length>248) throw new Problem("LongPath");
             if (String.IsNullOrWhiteSpace(path) || !Path.IsPathRooted(path)) throw new Problem("Paths");
             if (Windows) {
                 if (path.Length<4 || !((path[0]>='A' && path[0]<='Z') || (path[0]>='a' && path[0]<='z')) || path[1]!=':' || path[2]!='\\' || path.IndexOf(':',2)>=0 ||
@@ -213,6 +266,7 @@ namespace PortSyncBackup {
             return full.TrimEnd(Path.DirectorySeparatorChar);
         }
         static bool Tree(string path, bool cloud, bool create) {
+            if (Windows && path!=null && path.Length>248) throw new Problem("LongPath");
             var parts=new Stack<string>();
             for (var d=new DirectoryInfo(path); d.Parent!=null; d=d.Parent) parts.Push(d.FullName);
             while (parts.Count>0) {
@@ -275,7 +329,10 @@ namespace PortSyncBackup {
         public static string[] Validate(string roaming,string local,string folder,string privateRoot) {
             string c=Canonical(roaming), d=Canonical(local), f=Canonical(folder);
             string t=Path.Combine(f,"qBittorrent");
-            if (Overlap(f,c) || Overlap(f,d) || Overlap(f,Canonical(privateRoot))) throw new Problem("Unsafe");
+            // Match the independence required by the restore path.
+            string state=Canonical(privateRoot);
+            if (Overlap(c,d) || Overlap(c,state) || Overlap(d,state) ||
+                Overlap(f,c) || Overlap(f,d) || Overlap(f,state)) throw new Problem("Unsafe");
             if (String.Equals(Path.GetFileName(f),"qBittorrent",Ignore)) throw new Problem("Parent");
             if (Overlap(t,c) || Overlap(t,d)) throw new Problem("Unsafe");
             if (!Tree(c,false,false)) throw new Problem("Roaming");
@@ -452,7 +509,7 @@ namespace PortSyncBackup {
                     mine=false;
                     if (!undo) applied.Add(f);
                     if (LiveDigest(f.Dest)!=expected) throw new Problem("Verify");
-                } finally { if (mine && File.Exists(tmp)) File.Delete(tmp); }
+                } finally { if (mine && File.Exists(tmp)) Cleanup(tmp); }
             }
         }
         bool Rollback() {
@@ -510,7 +567,9 @@ namespace PortSyncBackup {
             public long Size, Stamp;
         }
         void Cancel() {
-            if (!rollingBack && (stop.WaitOne(0) || Object.Equals(bus["Cancel"],true))) throw new Problem("Cancelled");
+            object cancel=bus["Cancel"];
+            if (!rollingBack && (stop.WaitOne(0) || Object.Equals(cancel,true)
+                || (cancel!=null && Object.ReferenceEquals(cancel,bus["Snapshot"])))) throw new Problem("Cancelled");
         }
         static string Hex(byte[] hash) { return BitConverter.ToString(hash).Replace("-",""); }
         static string Key(string relative) {
@@ -579,7 +638,7 @@ namespace PortSyncBackup {
         }
         void Scan(int mask) {
             group=1;
-            if ((mask&1)!=0) {
+            if ((mask & (int)FileGroup.Settings)!=0) {
                 foreach (string leaf in new string[]{"qBittorrent.ini","qBittorrent-data.ini","categories.json",
                     "tags.json","watched_folders.json","watched_folders.ini","qBittorrent.conf"}) {
                     string path=Path.Combine(config,leaf);
@@ -587,10 +646,13 @@ namespace PortSyncBackup {
                 }
             }
             group=2;
-            if ((mask&2)!=0) {
+            if ((mask & (int)FileGroup.Progress)!=0) {
                 Files(true,"BT_backup",new string[]{".torrent",".fastresume"},0);
                 string db=Path.Combine(data,"torrents.db");
-                if (Check(db,recovery,false,true)) {
+                if (onlinePath!=null && !recovery) {
+                    Check(db,false,false,false);
+                    Add(onlinePath,Path.Combine(Relative(true),"torrents.db"));
+                } else if (Check(db,recovery,false,true)) {
                     if (!reconciling && (!recovery || ((selection&2)!=0 && previous.ContainsKey(Key(Path.Combine(Relative(true),"torrents.db")))))) {
                         database=db;
                         CheckDatabase();
@@ -601,14 +663,14 @@ namespace PortSyncBackup {
                 // still protects a populated profile that unexpectedly becomes empty.
             }
             group=4;
-            if ((mask&4)!=0) {
+            if ((mask & (int)FileGroup.Feeds)!=0) {
                 Files(false,"rss",new string[]{".json",".ini",".xml"},4);
                 Files(true,"rss",new string[]{".json",".ini",".xml"},4);
             }
             group=8;
-            if ((mask&8)!=0) Files(true,"nova3",new string[]{".py",".json",".ini"},4);
+            if ((mask & (int)FileGroup.Plugins)!=0) Files(true,"nova3",new string[]{".py",".json",".ini"},4);
             group=16;
-            if ((mask&16)!=0) Files(true,"GeoDB",new string[]{".mmdb"},0);
+            if ((mask & (int)FileGroup.GeoIP)!=0) Files(true,"GeoDB",new string[]{".mmdb"},0);
             if (!recovery && items.Count==0) throw new Problem("Empty");
         }
         // All reads are bounded. FileShare.Read rejects an app still writing.
@@ -642,7 +704,7 @@ namespace PortSyncBackup {
                     try {
                         if (Digest(f.Source,false,output)!=f.Digest) throw new Problem("Changing");
                         output.Flush(true);
-                    } catch { output.Dispose(); File.Delete(tmp); throw; }
+                    } catch { output.Dispose(); Cleanup(tmp); throw; }
                 }
                 try {
                     if (Digest(tmp,true,null)!=f.Digest) throw new Problem("Verify");
@@ -653,7 +715,7 @@ namespace PortSyncBackup {
                     if (f.Before==null) File.Move(tmp,f.Dest);
                     else File.Replace(tmp,f.Dest,null);
                     Changed++;
-                } finally { if (File.Exists(tmp)) File.Delete(tmp); }
+                } finally { if (File.Exists(tmp)) Cleanup(tmp); }
                 if (Digest(f.Dest,true,null)!=f.Digest) throw new Problem("Verify");
             }
         }
@@ -694,7 +756,7 @@ namespace PortSyncBackup {
             LoadLedger(known);
             bus["Progress"]="Checking source health";
             Scan(mask);
-            bool drop=(mask&2)!=0 && (Torrents*4<torrentCount*3 || Resume*4<resumeCount*3);
+            bool drop=(mask & (int)FileGroup.Progress)!=0 && (Torrents*4<torrentCount*3 || Resume*4<resumeCount*3);
             bool conflict=false;
             if (drop) Differences.Add("Torrents "+torrentCount+" to "+Torrents+"   /   Resume files "+resumeCount+" to "+Resume);
             int i=0;
@@ -748,6 +810,7 @@ namespace PortSyncBackup {
             // A new or removed torrent during a long pass invalidates the result.
             var end=new CopyJob(stop,bus);
             end.config=config; end.data=data; end.target=target;
+            end.onlinePath=onlinePath;
             end.Scan(mask);
             if (!keys.SetEquals(end.keys)) throw new Problem("Changing");
             CheckDatabase();
@@ -799,7 +862,7 @@ namespace PortSyncDesktop {
             if (b==null || b.Length<32 || b.Length>8388608) throw new InvalidDataException();
             int w=0,h=0;
             if (BitConverter.ToString(b,0,16)=="89-50-4E-47-0D-0A-1A-0A-00-00-00-0D-49-48-44-52" &&
-                Word(b,16)==0 && Word(b,20)==0 && b[24]<=8) {
+                Word(b,16)==0 && Word(b,20)==0 && (b[24]<=8 || (b[24]==16 && (b[25]==0 || b[25]==2 || b[25]==4 || b[25]==6)))) {
                 w=Word(b,18); h=Word(b,22);
             } else if (Word(b,0)==0xffd8) {
                 for(int i=2; i+9<b.Length && i<262144;) {

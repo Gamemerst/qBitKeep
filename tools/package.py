@@ -1,13 +1,14 @@
-"""Build the 1.3.4 Windows release and a separate source snapshot. Python 3.9+."""
+"""Build the 1.4.3 Windows release and a separate source snapshot. Python 3.9+."""
 import argparse
 import hashlib
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 ROOT = Path(__file__).resolve().parents[1]
-NAME = 'qBitKeep-1.3.4'
+NAME = 'qBitKeep-1.4.3'
 APP = ('qBitKeep.ps1', 'desktop/qBitKeep.cs', 'desktop/qBitKeep.ico', 'Setup.cmd')
 DOCS = (
+    'docs/rewrite.md', 'docs/snapshots.md',
     'README.md', 'LICENSE', 'SECURITY.md', 'AUDIT.md', 'CHANGELOG.md',
     'CONTRIBUTING.md', 'docs/guide.md', 'docs/compatibility.md', 'docs/backups.md', 'docs/qbitkeep.svg',
     'docs/screenshots/port-file.png', 'docs/screenshots/sync.png', 'docs/screenshots/backups.png',
@@ -15,14 +16,15 @@ DOCS = (
     'docs/screenshots/providers.png', 'docs/screenshots/appearance.png',
 )
 TESTS = (
-    'tests/Measure-Idle.ps1', 'tests/Test-Appearance.ps1', 'tests/Test-Automatic.ps1', 'tests/Test-Backup.ps1',
+    'tests/Test-Transport.ps1', 'tests/Test-ProfileBridge.ps1',
+    'tests/Test-Online.ps1', 'tests/Test-Native.ps1', 'tests/Test-Versions.ps1', 'tests/Test-ArchiveInterrupt.ps1', 'tests/Measure-Idle.ps1', 'tests/Test-Appearance.ps1', 'tests/Test-Automatic.ps1', 'tests/Test-Backup.ps1',
     'tests/Test-Interrupted.ps1', 'tests/Test-Health.ps1', 'tests/Test-Providers.ps1', 'tests/Test-Recovery.ps1',
     'tests/Test-Safety.ps1', 'tests/Test-Settings.ps1', 'tests/Test-TrayActions.ps1',
     'tests/Test-Windows.ps1', 'tests/Test-WindowsFlow.ps1', 'tests/test_http.py',
 )
 SOURCE_ONLY = (
     '.gitattributes', '.gitignore', 'tools/package.py',
-    '.github/workflows/windows.yml', '.github/workflows/checks.yml',
+    '.github/workflows/windows.yml', '.github/workflows/checks.yml', '.github/workflows/release.yml',
     '.github/ISSUE_TEMPLATE/bug.yml', '.github/ISSUE_TEMPLATE/feature.yml',
     '.github/ISSUE_TEMPLATE/config.yml', '.github/pull_request_template.md',
     '.github/social-preview.png',
@@ -45,25 +47,54 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-BUNDLED = ('NetworkPulse.cs', 'Tray.cs', 'Storage.cs', 'Tray.xaml', 'Menu.xaml')
+BUNDLED = ('Storage.cs', 'Tray.xaml', 'Menu.xaml')
+
+
+PARTS = (
+    'src/powershell/Entry.ps1',
+    'src/powershell/Providers.ps1',
+    'src/powershell/NativeProviders.ps1',
+    'src/powershell/Listener.ps1',
+    'src/powershell/WebUI.ps1',
+    'src/powershell/Binding.ps1',
+    'src/powershell/Profiles.ps1',
+    'src/powershell/Watcher.ps1',
+    'src/powershell/State.ps1',
+    'src/powershell/Graphics.ps1',
+    'src/powershell/Storage.ps1',
+    'src/powershell/Backup.ps1',
+    'src/powershell/BackupService.ps1',
+    'src/powershell/Layout.ps1',
+    'src/powershell/Tray.ps1',
+    'src/powershell/Panels.ps1',
+    'src/powershell/Navigation.ps1',
+    'src/powershell/HistoryView.ps1',
+    'src/powershell/Diagnostics.ps1',
+    'src/powershell/BackupView.ps1',
+    'src/powershell/Preferences.ps1',
+    'src/powershell/Animation.ps1',
+    'src/powershell/Display.ps1',
+    'src/powershell/Settings.ps1',
+    'src/powershell/Service.ps1',
+    'src/powershell/Installer.ps1',
+    'src/powershell/Setup.ps1',
+)
+SOURCE_ONLY += PARTS + ('tests/core/QBitKeep.Core.Tests.csproj','tests/core/Program.cs','src/QBitKeep.Core.csproj','src/NetworkPulse.cs','src/Tray.cs','src/Transport.cs','src/Runtime.cs','src/Retention.cs','src/Versions.cs','src/OnlineDatabase.cs')
 
 
 def assemble():
-    """Keep the installed script standalone. Read only allowlisted source fragments."""
-    script = read_input(APP[0]).decode('utf-8').replace('\r\n', '\n')
+    # Fixed build order. No runtime imports or scanning user-writable directories.
+    script = ''.join(read_input(n).decode('utf-8').replace('\r\n', '\n') for n in PARTS)
     for name in BUNDLED:
-        marker = '# bundle: ' + name + '\n'
-        if script.count(marker) != 1:
-            raise ValueError('Expected one bundle marker for ' + name)
-        opening = script.index(marker) + len(marker)
-        start = script.index('\n', opening) + 1
-        if script[opening:start].strip() not in ("return @'", "Add-Type -TypeDefinition @'"):
-            raise ValueError('Unexpected here-string for ' + name)
-        end = script.index("\n'@\n", start) + 1
+        token = '# embed ' + name + '\n'
         text = read_input('src/' + name).decode('utf-8')
-        if not text.endswith('\n') or any(line.startswith("'@") for line in text.splitlines()):
-            raise ValueError('Invalid here-string content in ' + name)
-        script = script[:start] + text + script[end:]
+        if name == 'Storage.cs':
+            text += read_input('src/Versions.cs').decode('utf-8') + read_input('src/OnlineDatabase.cs').decode('utf-8')
+            for helper in ('NetworkPulse.cs', 'Tray.cs', 'Transport.cs', 'Runtime.cs', 'Retention.cs'):
+                text += '\n' + read_input('src/' + helper).decode('utf-8')
+        if script.count(token) != 1 or not text.endswith('\n') or any(line.startswith("'@") for line in text.splitlines()):
+            raise ValueError('Invalid bundle input ' + name)
+        script = script.replace(token, text)
     return script.replace('\n', '\r\n').encode('utf-8')
 
 
@@ -76,8 +107,8 @@ def sync():
 
 def verify():
     if read_input(APP[0]) != assemble():
-        raise ValueError('Embedded C# or XAML differs from src/. Run python tools/package.py --sync and review the diff.')
-    print('Embedded C# and XAML match src/.')
+        raise ValueError('Assembled script differs from src/. Run python tools/package.py --sync and review the diff.')
+    print('PowerShell, C# and XAML match src/.')
 
 
 def archive(folder, name, files):

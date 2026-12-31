@@ -44,6 +44,16 @@ function Parse-Lease([string]$Sample) { Find-LiveMapping $Sample $after $now }
 
 Check ((Parse-Lease ("stray PortForwarding Status`n"+$line)).Port -eq 63368) 'later lease supersedes malformed line'
 Check (!(Parse-Lease ($line+"stray PortForwarding Status`n"))) 'never reuse a lease across a malformed event'
+Check ((Parse-Lease ($line+$line.Replace('.141Z','.140Z'))).Port -eq 63368) 'one millisecond of log jitter'
+Check ((Find-LiveMapping $line $after $now.AddSeconds(48)).Port -eq 63368) 'refresh jitter within lease'
+Check (!(Find-LiveMapping $line $after $now.AddSeconds(55))) 'never trust final five seconds'
+$early=$line.Replace('.141Z','.143Z')
+Check ((Parse-Lease ($change+$early)).Port -eq 63368) 'first grant one millisecond behind announcement'
+Check ((Parse-Lease ($updated+$line.Replace('.141Z','.149Z'))).Port -eq 63368) 'status ahead of grant'
+Check ((Parse-Lease ($line.Replace('63368','45678')+$change+$early)).Port -eq 63368) 'new grant one millisecond behind change'
+Check (!(Parse-Lease ($disconnect+$line.Replace('.141Z','.146Z')))) 'jitter cannot defeat disconnect'
+Check (!(Parse-Lease ($change.Replace('63368','')+$early))) 'jitter cannot defeat revocation'
+Check (!(Parse-Lease ($change.Replace('63368','44444')+$early))) 'jitter cannot defeat changed port'
 Check ((Parse-Lease $line).Port -eq 63368) 'refresh with CRLF'
 Check ((Parse-Lease ($line + $change + $updated)).Port -eq 63368) 'consistent app events'
 Check ((Parse-Lease ($line.Replace("01:25:29.141Z","03:25:29.141+02:00"))).Port -eq 63368) 'offset timestamp'
@@ -103,6 +113,7 @@ Check (!(Get-VerifiedMapping $state)) 'no adapter'
 Check ($state.Key -eq '') 'loss invalidates generation'
 
 $script:listener = [pscustomobject]@{LocalAddress='0.0.0.0'; OwningProcess=1}
+function Get-NativeListeners { return $null }
 function Get-NetTCPConnection { $script:listener }
 function Get-Process {
     [pscustomobject]@{Path=$script:procPath; SessionId=[Diagnostics.Process]::GetCurrentProcess().SessionId; Id=1; StartTime=$script:stamp}
@@ -124,6 +135,14 @@ $script:stamp = $script:stamp.AddSeconds(1)
 Reject { Assert-Listener $session } 'process restart' '*restarted*'
 $script:listener=@($script:listener,$script:listener)
 Reject { Assert-Listener $session } 'more than one listener' '*dedicated*'
+& {
+    $saved=$script:listener
+    try {
+        $script:listener=$saved[0]
+        function Get-Process { throw [UnauthorizedAccessException]::new('private') }
+        Reject { Get-WebListener 18080 } 'inaccessible listener' '*non-administrator*'
+    } finally { $script:listener=$saved }
+}
 
 $script:lease = [pscustomobject]@{Name='ProtonVPN'; Key='a'; IP='10.2.0.2'; Port=63368; Expires=[datetimeoffset]::UtcNow.AddMinutes(1)}
 $script:active = $script:lease
