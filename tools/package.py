@@ -24,7 +24,7 @@ TESTS = (
 )
 SOURCE_ONLY = (
     '.gitattributes', '.gitignore', 'tools/package.py',
-    '.github/workflows/windows.yml', '.github/workflows/checks.yml',
+    '.github/workflows/windows.yml', '.github/workflows/checks.yml', '.github/workflows/release.yml',
     '.github/ISSUE_TEMPLATE/bug.yml', '.github/ISSUE_TEMPLATE/feature.yml',
     '.github/ISSUE_TEMPLATE/config.yml', '.github/pull_request_template.md',
     '.github/social-preview.png',

@@ -1,0 +1,48 @@
+name: Stage release downloads
+on:
+  push:
+    tags: ['v1.4.3']
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  stage:
+    # Only the public release tag may add files to an existing draft.
+    if: github.repository == 'Gamemerst/qBitKeep' && github.ref == 'refs/tags/v1.4.3'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Confirm the tag is the reviewed main commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)"
+      - name: Rebuild and verify the release packages
+        run: |
+          set -euo pipefail
+          python3 tools/package.py dist
+          cd dist
+          unzip -q qBitKeep-1.4.3.zip
+          unzip -q qBitKeep-1.4.3-Source.zip
+          sha256sum -c SHA256SUMS.txt
+          python3 qBitKeep-1.4.3-Source/tools/package.py ../rebuilt
+          for file in *.zip SHA256SUMS.txt; do cmp "$file" "../rebuilt/$file"; done
+      - name: Attach only the verified files to the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          draft=$(gh release view "$GITHUB_REF_NAME" --json isDraft,assets,body)
+          jq -e '.isDraft and (.assets | length == 0)' <<< "$draft" >/dev/null
+          for file in dist/*.zip; do
+            hash=$(sha256sum "$file" | cut -d' ' -f1)
+            jq -r .body <<< "$draft" | grep -Fxi "$hash"
+          done
+          gh release upload "$GITHUB_REF_NAME" dist/qBitKeep-1.4.3.zip dist/qBitKeep-1.4.3-Source.zip dist/SHA256SUMS.txt
